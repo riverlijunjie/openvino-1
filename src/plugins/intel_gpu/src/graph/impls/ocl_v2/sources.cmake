@@ -35,6 +35,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe/expert_weight_provider.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/expert_weight_providers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/expert_weight_providers.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/les_coordinator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/les_coordinator.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/lru_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/lru_cache.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_base.hpp

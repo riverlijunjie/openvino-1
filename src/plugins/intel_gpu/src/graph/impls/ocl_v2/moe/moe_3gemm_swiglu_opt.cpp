@@ -9,12 +9,14 @@
 #include "openvino/runtime/shared_buffer.hpp"
 #include "lru_cache.hpp"
 #include "expert_weight_providers.hpp"
+#include "les_coordinator.hpp"
 // clang-format on
 
 using ov::intel_gpu::ocl::moe::get_slot_layout;
 using ov::intel_gpu::ocl::moe::has_contiguous_expert_slices;
 using ov::intel_gpu::ocl::moe::IExpertWeightProvider;
 using ov::intel_gpu::ocl::moe::is_per_expert;
+using ov::intel_gpu::ocl::moe::LesCoordinator;
 using ov::intel_gpu::ocl::moe::OffloadExpertWeightProvider;
 using ov::intel_gpu::ocl::moe::ResidentExpertWeightProvider;
 using ov::intel_gpu::ocl::moe::RoutedWeightViews;
@@ -45,10 +47,15 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include "intel_gpu/graph/kernel_impl_params.hpp"
 #    include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #    include "intel_gpu/runtime/lru_cache.hpp"
+#    include "intel_gpu/runtime/memory_caps.hpp"
 #    include "intel_gpu/runtime/stream.hpp"
 #    include "moe_3gemm_fused_inst.h"
 #    include "ocl_v2/utils/jitter.hpp"
 #    include "primitive_inst.h"
+
+#    if defined(OV_GPU_WITH_OCL_RT) || defined(OV_GPU_WITH_ZE_RT)
+#        include "ocl/ocl_stream.hpp"
+#    endif
 
 namespace ov::intel_gpu::ocl {
 
@@ -717,13 +724,306 @@ public:
     // OTD slot ids read by kernels that are still in flight when execute() returns,
     // so the buffer must outlive the per-call scratch_buffers.
     memory::ptr _expert_index_buffer;
+    memory::ptr _topk_readback_host;
+    memory::ptr _act_readback_host;
+    memory::ptr _slot_index_staging;
+    event::ptr _last_idx_copy_ev;
+
+    static std::shared_ptr<IExpertWeightProvider> resolve_weight_provider(const program* prog,
+                                                                          const std::shared_ptr<const moe_3gemm_fused_compressed>& cur_moe,
+                                                                          bool supports_les_decode) {
+        if (cur_moe->_otd.lru_expert_num == 0U) {
+            return std::make_shared<ResidentExpertWeightProvider>();
+        }
+        auto make_offload = [&cur_moe]() -> std::shared_ptr<cldnn::moe_weight_provider_base> {
+            return std::make_shared<OffloadExpertWeightProvider>(cur_moe->_otd.lru_expert_num,
+                                                                 cur_moe->_config,
+                                                                 cur_moe->_otd.weight_bin_offsets,
+                                                                 cur_moe->_otd.weights_path);
+        };
+        std::shared_ptr<OffloadExpertWeightProvider> offload_wp;
+        if (prog != nullptr && prog->has_node(cur_moe->id)) {
+            auto base_wp = prog->get_node(cur_moe->id).as<moe_3gemm_fused_compressed>().get_or_create_weight_provider(make_offload);
+            offload_wp = std::dynamic_pointer_cast<OffloadExpertWeightProvider>(base_wp);
+        } else {
+            offload_wp = std::dynamic_pointer_cast<OffloadExpertWeightProvider>(make_offload());
+        }
+        OPENVINO_ASSERT(offload_wp != nullptr, "Failed to initialize OffloadExpertWeightProvider for ", cur_moe->id);
+        offload_wp->set_supports_les_decode(supports_les_decode);
+        return offload_wp;
+    }
+
+    LesCoordinator* get_or_init_les_coordinator(cldnn::network& cur_net) {
+        if (!_weight_provider->is_offloaded() || !cur_net.get_config().get_moe_offload_les()) {
+            return nullptr;
+        }
+        auto existing = cur_net.get_moe_offload_coordinator();
+        if (!existing) {
+            auto created = std::make_shared<LesCoordinator>(cur_net);
+            cur_net.set_moe_offload_coordinator(created);
+            existing = std::move(created);
+        }
+        return static_cast<LesCoordinator*>(existing.get());
+    }
+
+    void quiesce_les_if_active(typed_primitive_inst<moe_3gemm_fused_compressed>& instance) {
+        if (!_weight_provider->is_offloaded()) {
+            return;
+        }
+        const auto& coord = instance.get_network().get_moe_offload_coordinator();
+        if (coord != nullptr) {
+            const uint64_t sync_step = coord->quiesce_for_sync_exec();
+            static_cast<OffloadExpertWeightProvider*>(_weight_provider.get())->set_sync_step_hint(sync_step);
+        }
+    }
+
+    static bool is_contiguous_single_token_hidden(const cldnn::layout& l,
+                                                  size_t hidden_size,
+                                                  size_t mem_bytes,
+                                                  size_t& out_elem_bytes,
+                                                  size_t& out_byte_offset) {
+        if (l.is_dynamic() || !cldnn::format::is_simple_data_format(l.format) || l.count() != hidden_size) {
+            return false;
+        }
+        if (l.data_type == cldnn::data_types::f16) {
+            out_elem_bytes = 2U;
+        } else if (l.data_type == cldnn::data_types::f32) {
+            out_elem_bytes = 4U;
+        } else {
+            return false;
+        }
+        const auto dims = l.get_dims();
+        const auto pitches = l.get_pitches();
+        if (dims.size() != pitches.size()) {
+            return false;
+        }
+        for (size_t d = 0U; d < dims.size(); ++d) {
+            if (dims[d] > 1 && (static_cast<size_t>(dims[d]) != hidden_size || pitches[d] != 1)) {
+                return false;
+            }
+        }
+        out_byte_offset = l.get_linear_offset() * out_elem_bytes;
+        return (out_byte_offset + (hidden_size * out_elem_bytes)) <= mem_bytes;
+    }
+
+    struct LesGemvExecContext {
+        bool active = false;
+        bool needs_fallback = false;
+        std::vector<size_t> leased_unique_slots;
+    };
+
+    LesGemvExecContext prepare_batched_gemv_les(const std::vector<cldnn::event::ptr>& events,
+                                                cldnn::stream& stream,
+                                                typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                                scratch_buffers& scratch,
+                                                size_t token_num) {
+        LesGemvExecContext ctx;
+        if (!_weight_provider->is_offloaded() || token_num != 1U) {
+            return ctx;
+        }
+        auto& cur_net = instance.get_network();
+        if (!cur_net.get_config().get_moe_offload_les()) {
+            return ctx;
+        }
+        auto* offload_wp = static_cast<OffloadExpertWeightProvider*>(_weight_provider.get());
+        if (!offload_wp->supports_les_decode()) {
+            return ctx;
+        }
+        auto* les_coord = get_or_init_les_coordinator(cur_net);
+        const int32_t layer_idx_i32 = offload_wp->les_layer_idx();
+        if (les_coord == nullptr || layer_idx_i32 < 0) {
+            return ctx;
+        }
+        ctx.active = true;
+        const auto layer_idx = static_cast<uint32_t>(layer_idx_i32);
+
+        const auto routed_inputs = get_routed_inputs(instance);
+        const auto slot_views = get_slot_views(instance);
+        offload_wp->update_slot_handles(slot_views);
+
+        const uint64_t step_id = les_coord->begin_decode_layer(layer_idx);
+        const auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
+        const size_t topk_count = static_cast<size_t>(cur_moe->_config.top_k);
+        const size_t topk_bytes = topk_count * sizeof(uint32_t);
+        const size_t hidden_size = static_cast<size_t>(cur_moe->_config.hidden_size);
+
+        auto [hidden_states_mem_ptr, hidden_states_layout] = get_input_info(instance, static_cast<int>(MOE3GemmInputIndex::HIDDEN_STATES));
+        size_t act_elem_bytes = 0U;
+        size_t act_byte_offset = 0U;
+        const bool need_lookahead =
+            (cur_net.get_config().get_moe_offload_les_lookahead_depth() > 0U) && les_coord->has_predictable_target_after(layer_idx) &&
+            hidden_states_mem_ptr != nullptr &&
+            is_contiguous_single_token_hidden(hidden_states_layout, hidden_size, hidden_states_mem_ptr->size(), act_elem_bytes, act_byte_offset);
+
+        auto& engine = cur_net.get_engine();
+        const bool supports_usm_host = engine.supports_allocation(allocation_type::usm_host);
+        const bool is_in_order = (stream.get_queue_type() == QueueTypes::in_order);
+        if (!is_in_order && !events.empty()) {
+            stream.wait_for_events(events);
+        }
+
+        std::vector<uint8_t> fallback_act_bytes;
+        if (need_lookahead) {
+            const size_t act_copy_bytes = hidden_size * act_elem_bytes;
+            if (supports_usm_host) {
+                if (!_act_readback_host || _act_readback_host->size() < act_copy_bytes) {
+                    const cldnn::layout host_act_layout(ov::PartialShape{static_cast<int64_t>(act_copy_bytes)}, data_types::u8, format::bfyx);
+                    _act_readback_host = engine.allocate_memory(host_act_layout, allocation_type::usm_host, false);
+                }
+                bool copied_no_event = false;
+#    if defined(OV_GPU_WITH_OCL_RT) || defined(OV_GPU_WITH_ZE_RT)
+                if (is_in_order && cldnn::memory_capabilities::is_usm_type(hidden_states_mem_ptr->get_allocation_type())) {
+                    if (auto* ocl_strm = dynamic_cast<cldnn::ocl::ocl_stream*>(&stream)) {
+                        const auto* src_ptr = static_cast<const uint8_t*>(hidden_states_mem_ptr->buffer_ptr()) + act_byte_offset;
+                        auto* dst_ptr = static_cast<uint8_t*>(_act_readback_host->buffer_ptr());
+                        ocl_strm->get_usm_helper().enqueue_memcpy(ocl_strm->get_cl_queue(), dst_ptr, src_ptr, act_copy_bytes, false, nullptr, nullptr);
+                        copied_no_event = true;
+                    }
+                }
+#    endif
+                if (!copied_no_event) {
+                    hidden_states_mem_ptr->copy_to(stream, *_act_readback_host, act_byte_offset, 0U, act_copy_bytes, !is_in_order);
+                }
+            } else {
+                fallback_act_bytes.resize(act_copy_bytes);
+                hidden_states_mem_ptr->copy_to(stream, fallback_act_bytes.data(), act_byte_offset, 0U, act_copy_bytes, true);
+            }
+        }
+
+        std::vector<uint32_t> expert_ids(topk_count);
+        if (supports_usm_host) {
+            if (!_topk_readback_host || _topk_readback_host->size() < topk_bytes) {
+                const cldnn::layout host_topk_layout(ov::PartialShape{static_cast<int64_t>(topk_bytes)}, data_types::u8, format::bfyx);
+                _topk_readback_host = engine.allocate_memory(host_topk_layout, allocation_type::usm_host, false);
+            }
+            scratch.topk_id->copy_to(stream, *_topk_readback_host, 0U, 0U, topk_bytes, true);
+            std::memcpy(expert_ids.data(), _topk_readback_host->buffer_ptr(), topk_bytes);
+        } else {
+            scratch.topk_id->copy_to(stream, expert_ids.data(), 0U, 0U, topk_bytes, true);
+        }
+
+        std::optional<std::vector<float>> next_u_src_f32;
+        if (need_lookahead) {
+            std::vector<float> u_src_f32(hidden_size);
+            const void* raw_act = supports_usm_host ? _act_readback_host->buffer_ptr() : fallback_act_bytes.data();
+            if (act_elem_bytes == 2U) {
+                const auto* f16_ptr = static_cast<const ov::float16*>(raw_act);
+                ov::intel_gpu::ocl::moe::convert_f16_to_f32_cpu(f16_ptr, u_src_f32.data(), hidden_size);
+            } else {
+                const auto* f32_ptr = static_cast<const float*>(raw_act);
+                std::copy_n(f32_ptr, hidden_size, u_src_f32.begin());
+            }
+            next_u_src_f32 = std::move(u_src_f32);
+        }
+
+        auto acq_opt = les_coord->acquire_for_decode_exec(layer_idx, step_id, expert_ids, std::move(next_u_src_f32));
+        if (!acq_opt.has_value()) {
+            quiesce_les_if_active(instance);
+            if (auto* perf = moe_otd::get_perf_counters()) {
+                perf->batched_fallbacks.fetch_add(1U, std::memory_order_relaxed);
+            }
+            ctx.needs_fallback = true;
+            return ctx;
+        }
+        auto acq = std::move(*acq_opt);
+
+        struct TempPinGuard {
+            OffloadExpertWeightProvider* wp = nullptr;
+            const std::vector<size_t>* slots = nullptr;
+            ~TempPinGuard() {
+                if (wp != nullptr && slots != nullptr && !slots->empty()) {
+                    wp->release_decode_lease(*slots, nullptr);
+                }
+            }
+        } pin_guard{offload_wp, &acq.unique_slots};
+
+        if (!_expert_index_buffer || _expert_index_buffer->size() < topk_bytes) {
+            const cldnn::layout idx_layout({1, 1, 1, static_cast<ov::Dimension::value_type>(topk_bytes)}, ov::element::i8, cldnn::format::bfyx);
+            _expert_index_buffer = engine.allocate_memory(idx_layout, engine.get_preferred_memory_allocation_type(), false);
+        }
+
+        event::ptr idx_ev = nullptr;
+        if (supports_usm_host) {
+            if (!is_in_order && _last_idx_copy_ev != nullptr) {
+                _last_idx_copy_ev->wait();
+                _last_idx_copy_ev = nullptr;
+            }
+            if (!_slot_index_staging || _slot_index_staging->size() < topk_bytes) {
+                const cldnn::layout staging_layout(ov::PartialShape{static_cast<int64_t>(topk_bytes)}, data_types::u8, format::bfyx);
+                _slot_index_staging = engine.allocate_memory(staging_layout, allocation_type::usm_host, false);
+            }
+            auto* dst_u32 = static_cast<uint32_t*>(_slot_index_staging->buffer_ptr());
+            for (size_t i = 0U; i < acq.slot_for_each_input.size(); ++i) {
+                dst_u32[i] = static_cast<uint32_t>(acq.slot_for_each_input[i]);
+            }
+            bool idx_copied_no_event = false;
+#    if defined(OV_GPU_WITH_OCL_RT) || defined(OV_GPU_WITH_ZE_RT)
+            if (is_in_order && cldnn::memory_capabilities::is_usm_type(_expert_index_buffer->get_allocation_type())) {
+                if (auto* ocl_strm = dynamic_cast<cldnn::ocl::ocl_stream*>(&stream)) {
+                    ocl_strm->get_usm_helper().enqueue_memcpy(ocl_strm->get_cl_queue(),
+                                                              _expert_index_buffer->buffer_ptr(),
+                                                              _slot_index_staging->buffer_ptr(),
+                                                              topk_bytes,
+                                                              false,
+                                                              nullptr,
+                                                              nullptr);
+                    idx_copied_no_event = true;
+                }
+            }
+#    endif
+            if (!idx_copied_no_event) {
+                idx_ev = _expert_index_buffer->copy_from(stream, *_slot_index_staging, 0U, 0U, topk_bytes, false);
+            }
+            if (!is_in_order) {
+                _last_idx_copy_ev = idx_ev;
+            }
+        } else {
+            std::vector<uint32_t> slots_u32(acq.slot_for_each_input.size());
+            for (size_t i = 0U; i < acq.slot_for_each_input.size(); ++i) {
+                slots_u32[i] = static_cast<uint32_t>(acq.slot_for_each_input[i]);
+            }
+            idx_ev = _expert_index_buffer->copy_from(stream, slots_u32.data(), 0U, 0U, topk_bytes, true);
+        }
+        scratch._expert_index_buffer = _expert_index_buffer;
+
+        std::vector<event::ptr> param_evs;
+        for (const auto& [exp_id, slot_idx] : acq.params_to_sync) {
+            offload_wp->sync_params_for_slot(exp_id, slot_idx, routed_inputs, slot_views, stream, false, !is_in_order ? &param_evs : nullptr);
+        }
+
+        set_otd_weight_pointers(instance, scratch);
+
+        std::vector<event::ptr> barrier_events = std::move(acq.wait_write_events);
+        if (!is_in_order) {
+            if (idx_ev != nullptr) {
+                barrier_events.push_back(idx_ev);
+            }
+            for (auto& pev : param_evs) {
+                if (pev != nullptr) {
+                    barrier_events.push_back(std::move(pev));
+                }
+            }
+            for (const auto& up_ev : events) {
+                if (up_ev != nullptr) {
+                    barrier_events.push_back(up_ev);
+                }
+            }
+        }
+        if (!barrier_events.empty()) {
+            stream.enqueue_barrier(barrier_events);
+        }
+
+        ctx.leased_unique_slots = std::move(acq.unique_slots);
+        pin_guard.wp = nullptr;
+        return ctx;
+    }
 
     // --- OTD helper methods (used when _weight_provider->is_offloaded()) ---
 
     static RoutedWeightViews get_routed_inputs(const typed_primitive_inst<moe_3gemm_fused_compressed>& instance) {
         RoutedWeightViews inputs;
         for (size_t i = 0; i < 3; i++) {
-            const auto weight_input = static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0) + 3 * i;
+            const auto weight_input = static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0) + (3 * i);
             inputs.weight[i] = instance.input_memory_ptr(weight_input);
             inputs.scale[i] = instance.input_memory_ptr(weight_input + 1);
             inputs.zp[i] = instance.input_memory_ptr(weight_input + 2);
@@ -747,7 +1047,7 @@ public:
         slots.weight[1] = w.up_w;
         slots.weight[2] = w.down_w;
         for (size_t i = 0; i < 3; i++) {
-            const auto scale_input = static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + 3 * i;
+            const auto scale_input = static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + (3 * i);
             if (per_expert(scale_input)) {
                 slots.scale[i] = intermediates[MOE_INTERNAL_BUFFER_OTD_SCALE_SLOTS + i];
             }
@@ -782,7 +1082,9 @@ public:
         if (!_weight_provider->is_offloaded()) {
             return;
         }
-        if (!_weight_provider->is_bound()) {
+        auto* offload_wp = static_cast<OffloadExpertWeightProvider*>(_weight_provider.get());
+        offload_wp->verify_or_bind_network(instance.get_network().get_id(), instance.id());
+        if (!instance._weights.gate_w) {
             instance._weights.gate_w = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0));
             instance._weights.gate_z = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::ZP_0));
             instance._weights.gate_s = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0));
@@ -837,6 +1139,7 @@ public:
             needs_fallback = false;
             return;
         }
+        quiesce_les_if_active(instance);
         stream.finish();
 
         std::vector<uint32_t> expert_ids(topk_count);
@@ -879,6 +1182,7 @@ public:
             needs_fallback = false;
             return;
         }
+        quiesce_les_if_active(instance);
 
         std::vector<uint32_t> expert_ids(topk_count);
         batch_mem_ptr->copy_to(stream, expert_ids.data(), 0, 0, topk_count * sizeof(uint32_t), true);
@@ -916,6 +1220,7 @@ public:
             return false;
         }
 
+        quiesce_les_if_active(instance);
         dnn_stream.wait();
 
         auto& stream = instance.get_network().get_stream();
@@ -964,6 +1269,7 @@ public:
             return false;
         }
 
+        quiesce_les_if_active(instance);
         stream.finish();  // ensure routing kernel has written topk_ids
 
         size_t topk_count = token_num * max_topk;
@@ -1150,16 +1456,11 @@ public:
         }
         GPU_DEBUG_TRACE_DETAIL << "[DEBUG] moe_3gemm_swiglu_opt_impl(): batched_gemv_threshold=" << batched_gemv_threshold << std::endl;
 
-        // Weight provider: select based on OTD configuration.
+        // Weight provider: select shared per-node provider based on OTD configuration.
         auto cur_moe = node.as<moe_3gemm_fused_compressed>().get_primitive();
-        if (cur_moe->_otd.lru_expert_num > 0) {
-            _weight_provider = std::make_shared<OffloadExpertWeightProvider>(cur_moe->_otd.lru_expert_num,
-                                                                             cur_moe->_config,
-                                                                             cur_moe->_otd.weight_bin_offsets,
-                                                                             cur_moe->_otd.weights_path);
-        } else {
-            _weight_provider = std::make_shared<ResidentExpertWeightProvider>();
-        }
+        const bool les_decode_capable = (decode_impl == MoeGemmImpl::batched_gemv || decode_impl == MoeGemmImpl::int3_batched_gemv) &&
+                                        (cur_moe->_otd.lru_expert_num >= static_cast<size_t>(cur_moe->_config.top_k));
+        _weight_provider = resolve_weight_provider(&node.get_program(), cur_moe, les_decode_capable);
         // The slot buffers of a dynamic model are laid out at the first inference: check their layouts at compilation
         if (_weight_provider->is_offloaded()) {
             const auto num_expert = static_cast<size_t>(cur_moe->_config.num_expert);
@@ -1461,14 +1762,9 @@ public:
         const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ib.getKernelImplParams());
         auto cur_moe = impl_params->typed_desc<moe_3gemm_fused_compressed>();
         init(cur_moe);
-        if (cur_moe->_otd.lru_expert_num > 0) {
-            _weight_provider = std::make_shared<OffloadExpertWeightProvider>(cur_moe->_otd.lru_expert_num,
-                                                                             cur_moe->_config,
-                                                                             cur_moe->_otd.weight_bin_offsets,
-                                                                             cur_moe->_otd.weights_path);
-        } else {
-            _weight_provider = std::make_shared<ResidentExpertWeightProvider>();
-        }
+        const bool les_decode_capable = (decode_impl == MoeGemmImpl::batched_gemv || decode_impl == MoeGemmImpl::int3_batched_gemv) &&
+                                        (cur_moe->_otd.lru_expert_num >= static_cast<size_t>(cur_moe->_config.top_k));
+        _weight_provider = resolve_weight_provider(impl_params->prog, cur_moe, les_decode_capable);
     }
 
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
@@ -1556,10 +1852,10 @@ public:
                 return BufferDescriptor(get_slot_layout(input_layout, _weight_provider->resident_capacity(), expert_num), false, false);
             };
             for (size_t i = 0; i < 3; i++) {
-                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + 3 * i));  // 14-16: scales
+                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + (3 * i)));  // 14-16: scales
             }
             for (size_t i = 0; i < 3; i++) {
-                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::ZP_0) + 3 * i));  // 17-19: zero points
+                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::ZP_0) + (3 * i)));  // 17-19: zero points
             }
         }
         return internal_buffers;
@@ -1635,7 +1931,7 @@ public:
                 }
 
                 expert_mask.batch[expert_no].push_back(b);
-                expert_mask.topk[expert_no].push_back(t + b * max_topk);
+                expert_mask.topk[expert_no].push_back(t + (b * max_topk));
                 expert_mask.pred_flag[expert_no] = 1;
             }
         }
@@ -1725,7 +2021,7 @@ public:
         return stream.enqueue_kernel(*stage.kernel, desc, {}, events, needs_completion_event);
     }
 
-    static auto get_input_info(typed_primitive_inst<moe_3gemm_fused_compressed>& instance, int idx) {
+    static std::tuple<memory::ptr, layout> get_input_info(typed_primitive_inst<moe_3gemm_fused_compressed>& instance, int idx) {
         auto mem = instance.input_memory_ptr(idx);
         auto dep = instance.dependencies()[idx];
         auto layout = dep.first->get_impl_params()->get_output_layout(dep.second);
@@ -1751,10 +2047,35 @@ public:
 
         const size_t subgroup_size = instance.get_impl_params()->get_device_info().arch >= gpu_arch::xe2 ? 32 : 16;
 
-        auto batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
-        if (!batch_mem_ptr) {
-            return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
+        auto les_ctx = prepare_batched_gemv_les(events, stream, instance, scratch, token_num);
+        memory::ptr batch_mem_ptr = nullptr;
+        if (les_ctx.active) {
+            if (les_ctx.needs_fallback) {
+                return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
+            }
+            batch_mem_ptr = scratch._expert_index_buffer;
+        } else {
+            batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
+            if (!batch_mem_ptr) {
+                return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
+            }
         }
+
+        struct DecodeLeaseScopeGuard {
+            OffloadExpertWeightProvider* wp = nullptr;
+            const std::vector<size_t>* slots = nullptr;
+            ~DecodeLeaseScopeGuard() {
+                if (wp != nullptr && slots != nullptr && !slots->empty()) {
+                    wp->release_decode_lease(*slots, nullptr);
+                }
+            }
+            void commit(const event::ptr& read_done_ev) {
+                if (wp != nullptr && slots != nullptr && !slots->empty()) {
+                    wp->release_decode_lease(*slots, read_done_ev);
+                    wp = nullptr;
+                }
+            }
+        } decode_lease_guard{les_ctx.active ? static_cast<OffloadExpertWeightProvider*>(_weight_provider.get()) : nullptr, &les_ctx.leased_unique_slots};
 
         // gate
         const auto& mlp_gate_wei_mem = scratch.moe_fusion_wei_addr.weight[0];
@@ -1832,9 +2153,17 @@ public:
                                       args_down,
                                       {scratch.y},
                                       {token_num * compute_experts, subgroup_size, static_cast<size_t>(_hidden_size / N_BLOCK)},
-                                      {1, subgroup_size, SUBGROUP_NUM});
+                                      {1, subgroup_size, SUBGROUP_NUM},
+                                      les_ctx.active);
 
+            decode_lease_guard.commit(ret_event);
             ret = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
+            if (les_ctx.active) {
+                stream.flush();
+            } else if (_weight_provider->is_offloaded() &&
+                       (cur_net.get_moe_offload_coordinator() != nullptr || stream.get_queue_type() != QueueTypes::in_order)) {
+                on_after_exec_sync(stream);
+            }
         }
         return ret;
     }
@@ -1914,15 +2243,42 @@ public:
                                              typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                              scratch_buffers& scratch,
                                              size_t token_num) {
-        auto& stream = instance.get_network().get_stream();
+        auto& cur_net = instance.get_network();
+        auto& stream = cur_net.get_stream();
         const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
         _hidden_size = static_cast<int>(config.hidden_size);
         _intermediate_size = static_cast<int>(config.inter_size);
 
-        auto expert_ids = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
-        if (!expert_ids) {
-            return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
+        auto les_ctx = prepare_batched_gemv_les(events, stream, instance, scratch, token_num);
+        memory::ptr expert_ids = nullptr;
+        if (les_ctx.active) {
+            if (les_ctx.needs_fallback) {
+                return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
+            }
+            expert_ids = scratch._expert_index_buffer;
+        } else {
+            expert_ids = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
+            if (!expert_ids) {
+                return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
+            }
         }
+
+        struct DecodeLeaseScopeGuard {
+            OffloadExpertWeightProvider* wp = nullptr;
+            const std::vector<size_t>* slots = nullptr;
+            ~DecodeLeaseScopeGuard() {
+                if (wp != nullptr && slots != nullptr && !slots->empty()) {
+                    wp->release_decode_lease(*slots, nullptr);
+                }
+            }
+            void commit(const event::ptr& read_done_ev) {
+                if (wp != nullptr && slots != nullptr && !slots->empty()) {
+                    wp->release_decode_lease(*slots, read_done_ev);
+                    wp = nullptr;
+                }
+            }
+        } decode_lease_guard{les_ctx.active ? static_cast<OffloadExpertWeightProvider*>(_weight_provider.get()) : nullptr, &les_ctx.leased_unique_slots};
+
         GPU_DEBUG_TRACE_DETAIL << "\nexec_int3_batched_gemv(): token_num=" << token_num << ", max_topk=" << config.top_k
                                << ", has_shared=" << _has_shared_expert << std::endl;
 
@@ -1931,7 +2287,11 @@ public:
         using Projection = MoE3GemmInt3Gemv::Projection;
         constexpr size_t simd = MoE3GemmInt3Gemv::SIMD;
         constexpr size_t sgn = MoE3GemmInt3Gemv::SGN;
-        const auto gemv = [&](Projection proj, std::vector<memory::ptr> inputs, memory::ptr output, const std::vector<event::ptr>& deps) {
+        const auto gemv = [&](Projection proj,
+                              std::vector<memory::ptr> inputs,
+                              memory::ptr output,
+                              const std::vector<event::ptr>& deps,
+                              bool needs_completion_event = false) {
             const bool down = proj == Projection::DOWN;
             const size_t n = down ? config.hidden_size : config.inter_size;
             const size_t blocks = n / (sgn * int3_gemv_nbs[static_cast<size_t>(proj)]);
@@ -1941,7 +2301,8 @@ public:
                                  std::move(inputs),
                                  {output},
                                  {simd, sgn, pairs * blocks},
-                                 {simd, sgn, 1});
+                                 {simd, sgn, 1},
+                                 needs_completion_event);
         };
 
         const auto add_weights = [&](std::vector<memory::ptr>& inputs, int w, bool shared) {
@@ -1973,9 +2334,16 @@ public:
         if (_has_shared_expert) {
             down_inputs.push_back(scratch.routing_weights);  // shared_gate_in [token_num]
         }
-        ret_event = gemv(Projection::DOWN, down_inputs, scratch.y, {ret_event});
+        ret_event = gemv(Projection::DOWN, down_inputs, scratch.y, {ret_event}, les_ctx.active);
+        decode_lease_guard.commit(ret_event);
 
-        return exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
+        auto reduce_ev = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
+        if (les_ctx.active) {
+            stream.flush();
+        } else if (_weight_provider->is_offloaded() && (cur_net.get_moe_offload_coordinator() != nullptr || stream.get_queue_type() != QueueTypes::in_order)) {
+            on_after_exec_sync(stream);
+        }
+        return reduce_ev;
     }
 
     void update_rt_params(const primitive_inst& instance) override {
@@ -2785,6 +3153,7 @@ public:
             }
             execute_shared_expert(stream.get_onednn_stream(), static_cast<int>(token_num), hidden_states_mem_ptr, final_hidden_states_mem_ptr, scratch);
         }
+        on_after_exec_sync(stream);
         return ret_env;
     }
 };

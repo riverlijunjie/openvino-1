@@ -2,24 +2,35 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "plugin/ops/moe_offload_constant.hpp"
+
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <optional>
 
-#include "test_utils.h"
 #include "common_test_utils/test_assertions.hpp"
+#include "intel_gpu/op/fully_connected.hpp"
+#include "intel_gpu/op/moe_router_fused.hpp"
+#include "intel_gpu/op/placeholder.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
+#include "ocl_v2/moe/les_coordinator.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
-#include "intel_gpu/runtime/internal_properties.hpp"
 #include "ov_ops/moe_compressed.hpp"
-#include "plugin/ops/moe_offload_constant.hpp"
+#include "ov_ops/rms.hpp"
+#include "test_utils.h"
 
 using namespace ov::intel_gpu;
 
@@ -511,7 +522,7 @@ TEST(moe_offload_constant, resident_estimate_counts_scale_and_zero_point_slots) 
             ((index % 3 == 0) ? weights : params) += ov::shape_size(constant->get_shape()) > 1 ? constant->get_byte_size() : 0;
         }
         // Ratio 50 keeps 2 of the 4 experts: half of the weights go, half of the per-expert scales and zero points come as slots
-        EXPECT_EQ(get_model_resident_constant_bytes(model, 0) - get_model_resident_constant_bytes(model, 50), weights / 2 - params / 2);
+        EXPECT_EQ(get_model_resident_constant_bytes(model, 0) - get_model_resident_constant_bytes(model, 50), (weights / 2) - (params / 2));
     }
 }
 
@@ -532,4 +543,203 @@ TEST(moe_offload_constant, layer_sharing_weights_with_a_resident_layer_stays_res
         EXPECT_FALSE(is_moe_constant_offloadable(constant));
         EXPECT_FALSE(prepare_partial_upload(constant, 50).enabled);
     }
+}
+
+TEST(moe_offload_constant, extract_les_router_softmax_and_rms) {
+    constexpr size_t num_experts = 4;
+    constexpr size_t hidden_size = 128;
+    constexpr size_t top_k = 2;
+
+    auto g = MoETestGraph::build(num_experts, hidden_size);
+    const auto& hidden = g.parameters[0];
+
+    std::vector<float> gamma_vals(hidden_size);
+    for (size_t i = 0; i < hidden_size; ++i) {
+        gamma_vals[i] = 0.8F + (0.005F * static_cast<float>(i % 16U));
+    }
+    auto gamma_const = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1, 1, hidden_size}, gamma_vals);
+    auto rms_node = std::make_shared<ov::op::internal::RMS>(hidden, gamma_const, 1e-5, ov::element::f16, -1);
+
+    std::vector<ov::float16> gate_nk(num_experts * hidden_size);
+    for (size_t e = 0; e < num_experts; ++e) {
+        for (size_t h = 0; h < hidden_size; ++h) {
+            gate_nk[(e * hidden_size) + h] = ov::float16(0.01F * static_cast<float>((e + 1U) * ((h % 8U) + 1U)));
+        }
+    }
+    auto gate_const_nk = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{num_experts, hidden_size}, gate_nk);
+    auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+    auto fc_node = std::make_shared<ov::intel_gpu::op::FullyConnected>(rms_node, gate_const_nk, no_bias, ov::element::f16, true);
+
+    ov::intel_gpu::op::MoERouterFused::Config router_cfg{};
+    router_cfg.num_expert = num_experts;
+    router_cfg.top_k = top_k;
+    router_cfg.routing_type = ov::intel_gpu::op::MoERouterFused::RoutingType::SOFTMAX;
+    auto router_node = std::make_shared<ov::intel_gpu::op::MoERouterFused>(ov::OutputVector{fc_node->output(0)}, router_cfg);
+
+    g.moe_node->input(0).replace_source_output(rms_node->output(0));
+    g.moe_node->input(1).replace_source_output(router_node->output(0));
+    g.moe_node->input(2).replace_source_output(router_node->output(1));
+
+    const auto desc = extract_moe_les_router_desc(*g.moe_node);
+    ASSERT_TRUE(desc.is_valid());
+    EXPECT_EQ(desc.routing_type, cldnn::moe_les_routing_type::softmax);
+    EXPECT_TRUE(desc.has_rms);
+    EXPECT_NEAR(desc.rms_eps, 1e-5F, 1e-7F);
+    ASSERT_EQ(desc.rms_gamma.size(), hidden_size);
+    for (size_t i = 0; i < hidden_size; ++i) {
+        EXPECT_NEAR(desc.rms_gamma[i], gamma_vals[i], 1e-6F);
+    }
+    EXPECT_EQ(desc.gate_weights_nk, gate_nk);
+
+    // Also verify MatMul(transpose_b=false) + Convert + Transpose weight chain (disable_constant_folding pattern)
+    auto perm_const = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{1, 0});
+    auto gate_transposed_kn = std::make_shared<ov::op::v1::Transpose>(gate_const_nk, perm_const);
+    auto gate_converted_kn = std::make_shared<ov::op::v0::Convert>(gate_transposed_kn, ov::element::f16);
+    auto mm_node = std::make_shared<ov::op::v0::MatMul>(rms_node, gate_converted_kn, false, false);
+    auto router_mm = std::make_shared<ov::intel_gpu::op::MoERouterFused>(ov::OutputVector{mm_node->output(0)}, router_cfg);
+    g.moe_node->input(1).replace_source_output(router_mm->output(0));
+    g.moe_node->input(2).replace_source_output(router_mm->output(1));
+
+    const auto desc_mm = extract_moe_les_router_desc(*g.moe_node);
+    ASSERT_TRUE(desc_mm.is_valid());
+    EXPECT_EQ(desc_mm.gate_weights_nk, gate_nk);
+    EXPECT_TRUE(desc_mm.has_rms);
+}
+
+TEST(moe_offload_constant, extract_les_router_sigmoid_bias) {
+    constexpr size_t num_experts = 4;
+    constexpr size_t hidden_size = 128;
+    constexpr size_t top_k = 2;
+
+    auto g = MoETestGraph::build(num_experts, hidden_size);
+    const auto& hidden = g.parameters[0];
+
+    std::vector<ov::float16> gate_nk(num_experts * hidden_size, ov::float16(0.0F));
+    // Give expert 2 and expert 0 dominant positive weights on index 0 and 1
+    gate_nk[(2U * hidden_size) + 0U] = ov::float16(2.0F);
+    gate_nk[(0U * hidden_size) + 1U] = ov::float16(1.5F);
+    auto gate_const_nk = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{num_experts, hidden_size}, gate_nk);
+    auto mm_node = std::make_shared<ov::op::v0::MatMul>(hidden, gate_const_nk, false, true);
+
+    const std::vector<float> bias_vals = {0.05F, -0.4F, 0.35F, -0.2F};
+    auto bias_const = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1, num_experts}, bias_vals);
+    auto eps_const = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1}, std::vector<float>{1e-6F});
+
+    ov::intel_gpu::op::MoERouterFused::Config router_cfg{};
+    router_cfg.num_expert = num_experts;
+    router_cfg.top_k = top_k;
+    router_cfg.routing_type = ov::intel_gpu::op::MoERouterFused::RoutingType::SIGMOID_BIAS;
+    auto router_node =
+        std::make_shared<ov::intel_gpu::op::MoERouterFused>(ov::OutputVector{mm_node->output(0), bias_const->output(0), eps_const->output(0)}, router_cfg);
+
+    g.moe_node->input(1).replace_source_output(router_node->output(0));
+    g.moe_node->input(2).replace_source_output(router_node->output(1));
+
+    const auto desc = extract_moe_les_router_desc(*g.moe_node);
+    ASSERT_TRUE(desc.is_valid());
+    EXPECT_EQ(desc.routing_type, cldnn::moe_les_routing_type::sigmoid_bias);
+    EXPECT_FALSE(desc.has_rms);
+    ASSERT_EQ(desc.routing_bias.size(), num_experts);
+    for (size_t i = 0; i < num_experts; ++i) {
+        EXPECT_NEAR(desc.routing_bias[i], bias_vals[i], 1e-6F);
+    }
+
+    std::vector<float> gate_f32(gate_nk.size());
+    for (size_t i = 0; i < gate_nk.size(); ++i) {
+        gate_f32[i] = static_cast<float>(gate_nk[i]);
+    }
+    std::vector<float> h_in(hidden_size, 0.0F);
+    h_in[0] = 1.0F;
+    h_in[1] = 1.0F;
+    const auto predicted = ov::intel_gpu::ocl::moe::predict_les_router_topk_cpu(desc, desc, gate_f32, num_experts, hidden_size, top_k, h_in);
+    ASSERT_EQ(predicted.size(), top_k);
+    EXPECT_EQ(predicted[0], 2U);
+    EXPECT_EQ(predicted[1], 0U);
+}
+
+TEST(moe_offload_constant, extract_les_router_unsupported_degrades_gracefully) {
+    constexpr size_t num_experts = 4;
+    constexpr size_t hidden_size = 128;
+    constexpr size_t top_k = 2;
+
+    // Case 1: MOECompressed directly connected to Parameters (no MoERouterFused) -> invalid
+    auto g_plain = MoETestGraph::build(num_experts, hidden_size);
+    EXPECT_FALSE(extract_moe_les_router_desc(*g_plain.moe_node).is_valid());
+
+    // Case 2: Dynamic router gate weights (Parameter instead of Constant) -> invalid
+    auto g_dyn = MoETestGraph::build(num_experts, hidden_size);
+    auto dyn_gate = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{num_experts, hidden_size});
+    auto mm_dyn = std::make_shared<ov::op::v0::MatMul>(g_dyn.parameters[0], dyn_gate, false, true);
+    ov::intel_gpu::op::MoERouterFused::Config router_cfg{};
+    router_cfg.num_expert = num_experts;
+    router_cfg.top_k = top_k;
+    router_cfg.routing_type = ov::intel_gpu::op::MoERouterFused::RoutingType::SOFTMAX;
+    auto router_dyn = std::make_shared<ov::intel_gpu::op::MoERouterFused>(ov::OutputVector{mm_dyn->output(0)}, router_cfg);
+    g_dyn.moe_node->input(1).replace_source_output(router_dyn->output(0));
+    g_dyn.moe_node->input(2).replace_source_output(router_dyn->output(1));
+    EXPECT_FALSE(extract_moe_les_router_desc(*g_dyn.moe_node).is_valid());
+
+    // Case 3: RMS along non-inner axis (axis=1 on 3D input) -> has_rms stays false while gate weights remain valid
+    auto g_bad_rms = MoETestGraph::build(num_experts, hidden_size);
+    auto gamma_bad = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 1}, 1.0F);
+    auto bad_rms = std::make_shared<ov::op::internal::RMS>(g_bad_rms.parameters[0], gamma_bad, 1e-5, ov::element::f16, 1);
+    auto gate_const = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{num_experts, hidden_size}, 0.1F);
+    auto mm_bad_rms = std::make_shared<ov::op::v0::MatMul>(bad_rms, gate_const, false, true);
+    auto router_bad_rms = std::make_shared<ov::intel_gpu::op::MoERouterFused>(ov::OutputVector{mm_bad_rms->output(0)}, router_cfg);
+    g_bad_rms.moe_node->input(0).replace_source_output(bad_rms->output(0));
+    g_bad_rms.moe_node->input(1).replace_source_output(router_bad_rms->output(0));
+    g_bad_rms.moe_node->input(2).replace_source_output(router_bad_rms->output(1));
+    const auto desc_bad_rms = extract_moe_les_router_desc(*g_bad_rms.moe_node);
+    EXPECT_TRUE(desc_bad_rms.is_valid());
+    EXPECT_FALSE(desc_bad_rms.has_rms);
+
+    // Case 4: CPU predictor numeric guard against near-zero rms_gamma and NaN/Inf activations
+    cldnn::moe_les_router_desc guard_desc{};
+    guard_desc.routing_type = cldnn::moe_les_routing_type::sigmoid_bias;
+    guard_desc.has_rms = true;
+    guard_desc.rms_eps = 1e-6F;
+    guard_desc.rms_gamma = std::vector<float>(8, 1e-7F);
+    guard_desc.gate_weights_nk = std::vector<ov::float16>(num_experts * 8, ov::float16(0.5F));
+    guard_desc.routing_bias = {0.1F, 0.2F, 0.3F, 0.4F};
+    const std::vector<float> guard_gate_f32(num_experts * 8, 0.5F);
+    std::vector<float> bad_hidden(8, 1.0F);
+    bad_hidden[0] = std::numeric_limits<float>::quiet_NaN();
+    bad_hidden[1] = std::numeric_limits<float>::infinity();
+
+    const auto safe_indices = ov::intel_gpu::ocl::moe::predict_les_router_topk_cpu(guard_desc, guard_desc, guard_gate_f32, num_experts, 8, top_k, bad_hidden);
+    ASSERT_EQ(safe_indices.size(), top_k);
+    for (uint32_t idx : safe_indices) {
+        EXPECT_LT(idx, num_experts);
+    }
+
+    // Case 5: Vectorized F16->F32 conversion + multi-row/tail GEMV + score-margin confidence gating
+    constexpr size_t vec_hidden = 29U;
+    constexpr size_t vec_experts = 7U;
+    std::vector<ov::float16> f16_in(vec_hidden);
+    for (size_t j = 0U; j < vec_hidden; ++j) {
+        f16_in[j] = ov::float16(static_cast<float>(j + 1U) * 0.1F);
+    }
+    std::vector<float> f32_out(vec_hidden, 0.0F);
+    ov::intel_gpu::ocl::moe::convert_f16_to_f32_cpu(f16_in.data(), f32_out.data(), vec_hidden);
+    for (size_t j = 0U; j < vec_hidden; ++j) {
+        EXPECT_FLOAT_EQ(f32_out[j], static_cast<float>(f16_in[j]));
+    }
+
+    cldnn::moe_les_router_desc margin_desc{};
+    margin_desc.routing_type = cldnn::moe_les_routing_type::softmax;
+    margin_desc.has_rms = true;
+    margin_desc.rms_eps = 1e-6F;
+    margin_desc.rms_gamma = std::vector<float>(vec_hidden, 1.0F);
+    margin_desc.gate_weights_nk = std::vector<ov::float16>(vec_experts * vec_hidden, ov::float16(0.0F));
+    // Expert 2 strongly preferred, Expert 5 moderately preferred, Experts {0, 1, 3, 4, 6} tied near 0 (zero margin above 4th score)
+    margin_desc.gate_linear_bias = {0.01F, 0.005F, 5.0F, 0.0F, -0.01F, 2.5F, -0.02F};
+    const std::vector<float> zero_gate_f32(vec_experts * vec_hidden, 0.0F);
+
+    const auto ungated = ov::intel_gpu::ocl::moe::predict_les_router_topk_cpu(margin_desc, margin_desc, zero_gate_f32, vec_experts, vec_hidden, 3U, f32_out);
+    ASSERT_EQ(ungated, (std::vector<uint32_t>{2U, 5U, 0U}));
+
+    const auto gated =
+        ov::intel_gpu::ocl::moe::predict_les_router_topk_cpu(margin_desc, margin_desc, zero_gate_f32, vec_experts, vec_hidden, 3U, f32_out, 3U, 0.15F);
+    // Expert 0 has score 0.01 vs boundary (rank 3 = Expert 1, score 0.005) -> norm_margin = 0.005 / 4.995 = 0.001 < 0.15 -> pruned!
+    ASSERT_EQ(gated, (std::vector<uint32_t>{2U, 5U}));
 }

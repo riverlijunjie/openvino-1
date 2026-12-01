@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <sstream>
+
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/node_builders/moe_builders.hpp"
@@ -9,6 +11,7 @@
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "functional_test_utils/skip_tests_config.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
@@ -149,6 +152,60 @@ TEST_P(MoEOffloadFromIRFile, CompileModelWithOffloadRatioAndWeightsPath) {
         compiled_model =
             core->compile_model(model, ov::test::utils::DEVICE_GPU, {ov::intel_gpu::offload_ratio(offload_ratio_under_test), ov::weights_path(bin_path)}));
     check_compiled(compiled_model, offload_ratio_under_test);
+}
+
+TEST_P(MoEOffloadFromIRFile, ExportImportBlobWithLesMatchesResidentAndRejectsMultiStream) {
+    if (!GetParam()) {
+        GTEST_SKIP() << "mmap=false weightless inference tracked in #38584";
+    }
+    const auto model = read_model();
+    ov::CompiledModel offloaded;
+    ov::CompiledModel resident;
+    OV_ASSERT_NO_THROW(
+        offloaded = core->compile_model(
+            model,
+            ov::test::utils::DEVICE_GPU,
+            {ov::intel_gpu::offload_ratio(offload_ratio_under_test), ov::intel_gpu::moe_offload_les(true), ov::intel_gpu::moe_offload_les_threads(2U)}));
+    OV_ASSERT_NO_THROW(resident = core->compile_model(model, ov::test::utils::DEVICE_GPU, {ov::intel_gpu::offload_ratio(0)}));
+
+    std::stringstream blob_stream;
+    OV_ASSERT_NO_THROW(offloaded.export_model(blob_stream));
+
+    ov::CompiledModel imported;
+    OV_ASSERT_NO_THROW(imported = core->import_model(blob_stream,
+                                                     ov::test::utils::DEVICE_GPU,
+                                                     {ov::intel_gpu::offload_ratio(offload_ratio_under_test),
+                                                      ov::weights_path(bin_path),
+                                                      ov::intel_gpu::moe_offload_les(true),
+                                                      ov::intel_gpu::moe_offload_les_threads(2U)}));
+    check_compiled(imported, offload_ratio_under_test);
+
+    auto imported_req = imported.create_infer_request();
+    auto resident_req = resident.create_infer_request();
+    for (int seed = 1; seed <= 6; ++seed) {
+        const auto single_tok_input =
+            ov::test::utils::create_and_fill_tensor(ov::element::f16, ov::Shape{1, 1, hidden_size}, ov::test::utils::InputGenerateData(-1, 2, 100, seed));
+        imported_req.set_input_tensor(single_tok_input);
+        imported_req.infer();
+        resident_req.set_input_tensor(single_tok_input);
+        resident_req.infer();
+        ov::test::utils::compare(resident_req.get_output_tensor(), imported_req.get_output_tensor(), ov::element::f16, 1e-3, 1e-3);
+    }
+
+    // Multi-stream execution must be rejected for offloaded MoE models.
+    EXPECT_ANY_THROW({
+        auto multi_stream_model = core->compile_model(model,
+                                                      ov::test::utils::DEVICE_GPU,
+                                                      {ov::intel_gpu::offload_ratio(offload_ratio_under_test), ov::num_streams(ov::streams::Num(2))});
+        auto req0 = multi_stream_model.create_infer_request();
+        auto req1 = multi_stream_model.create_infer_request();
+        const auto in0 =
+            ov::test::utils::create_and_fill_tensor(ov::element::f16, ov::Shape{1, 1, hidden_size}, ov::test::utils::InputGenerateData(-1, 2, 100, 1));
+        req0.set_input_tensor(in0);
+        req1.set_input_tensor(in0);
+        req0.infer();
+        req1.infer();
+    });
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_MoEOffload, MoEOffloadFromIRFile, ::testing::Bool(), MoEOffloadFromIRFile::get_test_case_name);

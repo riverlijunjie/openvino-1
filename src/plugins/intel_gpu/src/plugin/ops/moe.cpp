@@ -84,10 +84,13 @@ static void CreateMOECompressedOp(ProgramBuilder& p, const std::shared_ptr<ov::o
         std::vector<size_t> weight_bin_offsets;
         std::filesystem::path weights_path;
         size_t lru_expert_num = 0;
-        prepare_moe_otd_params(p, op, weight_bin_offsets, weights_path, lru_expert_num);
+        cldnn::moe_les_router_desc les_router;
+        if (prepare_moe_otd_params(p, op, weight_bin_offsets, weights_path, lru_expert_num)) {
+            les_router = extract_moe_les_router_desc(*op);
+        }
 
         const std::string layerName = layer_type_name_ID(op);
-        const cldnn::moe_3gemm_fused_compressed moe(layerName, input_infos, config, weight_bin_offsets, weights_path, lru_expert_num);
+        const cldnn::moe_3gemm_fused_compressed moe(layerName, input_infos, config, weight_bin_offsets, weights_path, lru_expert_num, std::move(les_router));
         p.add_primitive(*op, moe);
     } else {
         // Create GEMM2_BIAS_SWIGLU_CLAMP specific primitives

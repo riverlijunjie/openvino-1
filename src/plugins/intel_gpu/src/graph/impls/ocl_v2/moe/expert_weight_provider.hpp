@@ -12,6 +12,7 @@
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "intel_gpu/runtime/memory.hpp"
 #include "intel_gpu/runtime/stream.hpp"
+#include "moe_3gemm_fused_inst.h"
 
 namespace ov::intel_gpu::ocl::moe {
 
@@ -36,21 +37,9 @@ cldnn::layout get_slot_layout(const cldnn::layout& input, size_t capacity, size_
 
 // Abstraction over "where the weights of a MoE layer's experts live" and how they
 // are made addressable on the device for a given set of activated experts.
-//
-// Two concrete strategies exist today, both expressible through this interface:
-//   * Fully resident: every expert's weights stay in device memory for the whole
-//     network lifetime (the ratio=0 path). acquire() is the identity mapping.
-//   * Offloaded (OTD): expert weights live on disk and are streamed on demand into
-//     a bounded set of device-resident slots managed by an LRU cache (ratio>0).
-//     acquire() deduplicates, assigns/streams slots, and returns the slot per expert.
-//
-// Keeping this behind an interface lets the MoE execution paths be written once,
-// independent of the residency strategy, and lets the offload machinery (LRU +
-// disk streaming + capacity serialization) be reused by other plugins/back-ends
-// by only swapping the device-buffer/stream adapter underneath.
-class IExpertWeightProvider {
+class IExpertWeightProvider : public cldnn::moe_weight_provider_base {
 public:
-    virtual ~IExpertWeightProvider() = default;
+    ~IExpertWeightProvider() override = default;
 
     // Releases any pinning established by the most recent acquisition.
     virtual void release() = 0;
@@ -66,8 +55,6 @@ public:
     // Returns nullopt if the number of unique experts exceeds resident_capacity()
     // (the caller should fall back to per-expert streaming).
     // The returned lease's slots vector is parallel to the input experts vector.
-    // `inputs` are the primitive inputs, `slots` the slot buffers that a miss loads; a scale / zero point without a slot buffer is
-    // shared by all the experts.
     virtual std::optional<ExpertSlotLease> try_acquire_simultaneous(const std::vector<uint32_t>& experts,
                                                                     const RoutedWeightViews& inputs,
                                                                     const RoutedWeightViews& slots,

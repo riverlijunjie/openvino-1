@@ -23,6 +23,7 @@
 #include "fully_connected_inst.h"
 #include "input_layout_inst.h"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
+#include "intel_gpu/graph/moe_offload_coordinator.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/graph/serialization/map_serializer.hpp"
 #include "intel_gpu/plugin/output_memory_block.hpp"
@@ -308,6 +309,13 @@ network::network(program::ptr program, uint16_t stream_id)
 network::network(program::ptr program, stream::ptr stream, uint16_t stream_id) : network(program, stream, false, stream_id == 0) {}
 
 network::~network() {
+    if (_moe_offload_coordinator != nullptr) {
+        if (_stream != nullptr) {
+            _stream->flush();
+        }
+        _moe_offload_coordinator->shutdown();
+        _moe_offload_coordinator.reset();
+    }
     if (_program != nullptr) {
         _program->cancel_compilation_context();
     }
@@ -802,7 +810,7 @@ std::string network::get_implementation_info(const primitive_id& id) const {
             if (!kernel_name.empty()) {
                 if (_program != nullptr) {
                     const auto& node = it->second->get_node();
-                    return kernel_name + "__" + dt_to_str(_program->get_inference_precision(node));
+                    return kernel_name + "__" + dt_to_str(program::get_inference_precision(node));
                 }
                 return kernel_name;
             }

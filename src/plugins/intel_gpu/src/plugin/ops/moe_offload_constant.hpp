@@ -11,13 +11,14 @@
 #include <memory>
 #include <string>
 
-#include "ov_ops/moe_compressed.hpp"
+#include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
 #include "intel_gpu/runtime/memory.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/constant.hpp"
+#include "ov_ops/moe_compressed.hpp"
 
 namespace ov::intel_gpu {
 
@@ -48,6 +49,10 @@ size_t get_moe_offload_slot_count(const ov::op::internal::MOECompressed& moe, si
 
 /// Offset of the data of `constant` in `weights_path`. Throws if the constant is not a view of that file.
 size_t get_weights_file_offset(const ov::op::v0::Constant& constant, const std::filesystem::path& weights_path);
+
+/// Extracts router gate weights, optional routing bias, and optional preceding RMSNorm gamma/epsilon
+/// for Lookahead Expert Scheduling (LES). Degrades gracefully to an empty invalid descriptor on non-standard patterns.
+cldnn::moe_les_router_desc extract_moe_les_router_desc(const ov::op::internal::MOECompressed& moe);
 
 struct PartialUploadDesc {
     bool enabled = false;
