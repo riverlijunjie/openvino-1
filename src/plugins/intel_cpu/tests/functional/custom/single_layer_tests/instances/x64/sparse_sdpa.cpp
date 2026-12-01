@@ -37,7 +37,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_SparseSDPA_CPU_HselEqualsHkv,
                                           testing::Values(SparseSDPAShape{})),
                          SparseSDPALayerCPUTest::getTestCaseName);
 
-// AMX paths: bf16 end-to-end, k_head_size % 32 == 0, sel_block_size == 4 (the real Qwen4 production shape). Falls back
+// AMX paths: bf16 end-to-end, k_head_size % 32 == 0, sel_block_size == 4 (the real production shape). Falls back
 // to the SIMD kernels on non-AMX hardware, with the same pass/fail bar.
 INSTANTIATE_TEST_SUITE_P(smoke_SparseSDPA_CPU_AMX,
                          SparseSDPALayerCPUTest,
