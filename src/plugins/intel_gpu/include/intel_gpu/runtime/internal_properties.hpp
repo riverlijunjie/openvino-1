@@ -220,6 +220,10 @@ static constexpr Property<bool, ov::PropertyMutability::RW> enable_rms_rope_fusi
 static constexpr Property<bool, ov::PropertyMutability::RW> moe_use_gpu_mask_gen_prefill{"GPU_MOE_USE_GPU_MASK_GEN_PREFILL"};
 static constexpr Property<bool, ov::PropertyMutability::RW> moe_use_grouped_gemm_prefill{"GPU_MOE_USE_GROUPED_GEMM_PREFILL"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> moe_batched_gemv_threshold{"GPU_MOE_BATCHED_GEMV_THRESHOLD"};
+static constexpr Property<bool, ov::PropertyMutability::RW> moe_offload_les{"GPU_MOE_OFFLOAD_LES"};
+static constexpr Property<size_t, ov::PropertyMutability::RW> moe_offload_les_threads{"GPU_MOE_OFFLOAD_LES_THREADS"};
+static constexpr Property<size_t, ov::PropertyMutability::RW> moe_offload_les_lookahead_depth{"GPU_MOE_OFFLOAD_LES_LOOKAHEAD_DEPTH"};
+static constexpr Property<size_t, ov::PropertyMutability::RW> moe_offload_les_max_prefetch{"GPU_MOE_OFFLOAD_LES_MAX_PREFETCH"};
 static constexpr Property<bool, ov::PropertyMutability::RW> disable_runtime_skip_reorder{"GPU_DISABLE_RUNTIME_SKIP_REORDER"};
 static constexpr Property<bool, ov::PropertyMutability::RW> asym_dynamic_quantization{"GPU_ASYM_DYNAMIC_QUANTIZATION"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> dynamic_quantization_threshold{"GPU_DYNAMIC_QUANTIZATION_THRESHOLD"};

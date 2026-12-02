@@ -5,7 +5,9 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
@@ -14,10 +16,16 @@
 namespace cldnn {
 namespace details {}
 
+struct moe_weight_provider_base {
+    virtual ~moe_weight_provider_base() = default;
+};
+
 template <>
 struct typed_program_node<moe_3gemm_fused_compressed> : public typed_program_node_base<moe_3gemm_fused_compressed> {
 private:
     using parent = typed_program_node_base<moe_3gemm_fused_compressed>;
+    mutable std::mutex _wp_mutex;
+    mutable std::shared_ptr<moe_weight_provider_base> _shared_weight_provider;
 
 public:
     using parent::parent;
@@ -31,6 +39,15 @@ public:
         return params;
     }
     std::vector<size_t> get_shape_infer_dependencies() const override { return {}; }
+
+    template <typename Factory>
+    std::shared_ptr<moe_weight_provider_base> get_or_create_weight_provider(Factory&& factory) const {
+        std::lock_guard<std::mutex> lock(_wp_mutex);
+        if (!_shared_weight_provider) {
+            _shared_weight_provider = std::forward<Factory>(factory)();
+        }
+        return _shared_weight_provider;
+    }
 };
 
 using moe_node = typed_program_node<moe_3gemm_fused_compressed>;

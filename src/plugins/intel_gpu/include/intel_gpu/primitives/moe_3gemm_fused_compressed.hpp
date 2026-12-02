@@ -3,13 +3,17 @@
 //
 
 #pragma once
+#include <cstdint>
 #include <filesystem>
-#include <vector>
 #include <string>
+#include <utility>
+#include <vector>
 
-#include "ov_ops/moe_compressed.hpp"
+#include "intel_gpu/graph/serialization/vector_serializer.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/memory.hpp"
+#include "openvino/core/type/float16.hpp"
+#include "ov_ops/moe_compressed.hpp"
 #include "primitive.hpp"
 
 namespace cldnn {
@@ -27,6 +31,63 @@ struct moe_weights {
     cldnn::memory::ptr down_z = nullptr;
 };
 
+enum class moe_les_routing_type : uint8_t { none = 0, softmax = 1, sigmoid_bias = 2 };
+
+/// @brief Serializable router and pre-normalization metadata used for cross-layer Lookahead Expert Scheduling (LES).
+struct moe_les_router_desc {
+    moe_les_routing_type routing_type = moe_les_routing_type::none;
+    bool has_rms = false;
+    float rms_eps = 1e-6F;
+    // Row-major [num_expert, hidden_size] stored in fp16
+    std::vector<ov::float16> gate_weights_nk;
+    // Optional linear bias of gate projection [num_expert]
+    std::vector<float> gate_linear_bias;
+    // Optional selection bias for SIGMOID_BIAS [num_expert]
+    std::vector<float> routing_bias;
+    // Optional RMSNorm affine weight gamma [hidden_size]
+    std::vector<float> rms_gamma;
+
+    bool is_valid() const {
+        return routing_type != moe_les_routing_type::none && !gate_weights_nk.empty();
+    }
+
+    bool operator==(const moe_les_router_desc& rhs) const {
+        return routing_type == rhs.routing_type && has_rms == rhs.has_rms && rms_eps == rhs.rms_eps && gate_weights_nk == rhs.gate_weights_nk &&
+               gate_linear_bias == rhs.gate_linear_bias && routing_bias == rhs.routing_bias && rms_gamma == rhs.rms_gamma;
+    }
+
+    void save(BinaryOutputBuffer& ob) const {
+        ob << static_cast<uint8_t>(routing_type);
+        ob << has_rms;
+        ob << rms_eps;
+        const auto gw_size = static_cast<uint64_t>(gate_weights_nk.size());
+        ob << gw_size;
+        if (gw_size > 0U) {
+            ob << make_data(gate_weights_nk.data(), gw_size * sizeof(ov::float16));
+        }
+        ob << gate_linear_bias;
+        ob << routing_bias;
+        ob << rms_gamma;
+    }
+
+    void load(BinaryInputBuffer& ib) {
+        uint8_t rt = 0U;
+        ib >> rt;
+        routing_type = static_cast<moe_les_routing_type>(rt);
+        ib >> has_rms;
+        ib >> rms_eps;
+        uint64_t gw_size = 0U;
+        ib >> gw_size;
+        gate_weights_nk.resize(static_cast<size_t>(gw_size));
+        if (gw_size > 0U) {
+            ib >> make_data(gate_weights_nk.data(), gw_size * sizeof(ov::float16));
+        }
+        ib >> gate_linear_bias;
+        ib >> routing_bias;
+        ib >> rms_gamma;
+    }
+};
+
 /// @brief Lightweight, serializable descriptor for the offload-to-disk (OTD) weight strategy.
 /// @details Consolidates the OTD plumbing so the primitive carries a single cohesive field
 /// instead of loose members. Empty/zero values mean OTD is disabled (fully resident). This is
@@ -36,16 +97,18 @@ struct moe_otd_descriptor {
     std::vector<size_t> weight_bin_offsets;
     std::filesystem::path weights_path;
     size_t lru_expert_num = 0;
+    moe_les_router_desc les_router{};
 
     bool operator==(const moe_otd_descriptor& rhs) const {
-        return weight_bin_offsets == rhs.weight_bin_offsets && weights_path == rhs.weights_path &&
-               lru_expert_num == rhs.lru_expert_num;
+        return weight_bin_offsets == rhs.weight_bin_offsets && weights_path == rhs.weights_path && lru_expert_num == rhs.lru_expert_num &&
+               les_router == rhs.les_router;
     }
 
     void save(BinaryOutputBuffer& ob) const {
         ob << weight_bin_offsets;
         ob << weights_path.string();
         ob << lru_expert_num;
+        les_router.save(ob);
     }
 
     void load(BinaryInputBuffer& ib) {
@@ -54,6 +117,7 @@ struct moe_otd_descriptor {
         ib >> path_str;
         weights_path = path_str;
         ib >> lru_expert_num;
+        les_router.load(ib);
     }
 };
 
@@ -137,10 +201,11 @@ struct moe_3gemm_fused_compressed : public primitive_base<moe_3gemm_fused_compre
                                const MOECompressed::Config& config,
                                const std::vector<size_t>& weight_bin_offsets = {},
                                const std::filesystem::path& weights_path = {},
-                               size_t lru_expert_num = 0)
+                               size_t lru_expert_num = 0,
+                               moe_les_router_desc les_router = {})
         : primitive_base(id, inputs, 1, {optional_data_type()}),
           _config(config),
-          _otd{weight_bin_offsets, weights_path, lru_expert_num} {}
+          _otd{weight_bin_offsets, weights_path, lru_expert_num, std::move(les_router)} {}
 
     MOECompressed::Config _config;
     moe_otd_descriptor _otd;

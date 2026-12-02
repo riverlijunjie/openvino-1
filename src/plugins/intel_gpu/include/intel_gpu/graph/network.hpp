@@ -68,6 +68,7 @@ private:
 
 class primitive_inst;
 class ICompilationContext;
+struct IMoeOffloadCoordinator;
 
 struct network {
 public:
@@ -249,6 +250,13 @@ public:
     std::shared_ptr<ShapePredictor> get_shape_predictor() { return _shape_predictor; }
     void set_shape_predictor(std::shared_ptr<ShapePredictor> shape_predictor) { _shape_predictor = shape_predictor; }
 
+    const std::shared_ptr<IMoeOffloadCoordinator>& get_moe_offload_coordinator() const {
+        return _moe_offload_coordinator;
+    }
+    void set_moe_offload_coordinator(std::shared_ptr<IMoeOffloadCoordinator> coordinator) {
+        _moe_offload_coordinator = std::move(coordinator);
+    }
+
 #ifdef GPU_DEBUG_CONFIG
     int64_t get_current_iteration_num() const { return iteration; }
 #else
@@ -301,6 +309,7 @@ private:
     output_chains_map _remote_output_chains;
 
     std::shared_ptr<ShapePredictor> _shape_predictor;
+    std::shared_ptr<IMoeOffloadCoordinator> _moe_offload_coordinator = nullptr;
 
     /// @brief Invalidate the recording of the previous iteration
     void invalidate_recording();

@@ -12,9 +12,20 @@
 #include <unordered_set>
 #include <vector>
 
+#include "intel_gpu/op/fully_connected.hpp"
+#include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "intel_gpu/op/moe_router_fused.hpp"
+#include "intel_gpu/op/placeholder.hpp"
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
+#include "ov_ops/rms.hpp"
 
 namespace ov::intel_gpu {
 
@@ -416,6 +427,257 @@ PartialUploadDesc try_prepare_partial_upload(cldnn::engine& engine,
                                        const_shape[0],
                                        desc.upload_bytes,
                                        const_layout.bytes_count());
+    return desc;
+}
+
+namespace {
+
+ov::Output<ov::Node> unwrap_les_passthrough(ov::Output<ov::Node> out) {
+    for (size_t hop = 0U; hop < 6U; ++hop) {
+        const auto* node = out.get_node();
+        if (node == nullptr || node->get_input_size() == 0U) {
+            break;
+        }
+        if (ov::is_type<ov::op::v0::Convert>(node)) {
+            out = node->input_value(0);
+            continue;
+        }
+        if (ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v0::Squeeze>(node) || ov::is_type<ov::op::v0::Unsqueeze>(node)) {
+            const auto& in_ps = node->input_value(0).get_partial_shape();
+            const auto& out_ps = out.get_partial_shape();
+            if (in_ps.is_static() && out_ps.is_static()) {
+                if (ov::shape_size(in_ps.to_shape()) == ov::shape_size(out_ps.to_shape())) {
+                    out = node->input_value(0);
+                    continue;
+                }
+            } else if (in_ps.rank().is_static() && out_ps.rank().is_static() && in_ps.rank().get_length() >= 1 && out_ps.rank().get_length() >= 1) {
+                const auto& in_last = *in_ps.rbegin();
+                const auto& out_last = *out_ps.rbegin();
+                if (in_last.is_static() && out_last.is_static() && in_last.get_length() == out_last.get_length()) {
+                    out = node->input_value(0);
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    return out;
+}
+
+bool strip_leading_ones_to_2d(const ov::Shape& shape, size_t& out_d0, size_t& out_d1) {
+    if (shape.size() < 2U) {
+        return false;
+    }
+    size_t start_dim = 0U;
+    while (shape.size() - start_dim > 2U && shape[start_dim] == 1U) {
+        ++start_dim;
+    }
+    if (shape.size() - start_dim != 2U) {
+        return false;
+    }
+    out_d0 = shape[start_dim];
+    out_d1 = shape[start_dim + 1U];
+    return true;
+}
+
+bool extract_2d_weight_nk(ov::Output<ov::Node> cur, bool transpose_b_attr, size_t num_expert, size_t hidden_size, std::vector<ov::float16>& out_nk) {
+    bool effective_nk = transpose_b_attr;
+    for (size_t hop = 0U; hop < 6U; ++hop) {
+        const auto* node = cur.get_node();
+        if (node == nullptr) {
+            return false;
+        }
+        if (ov::is_type<ov::op::v0::Convert>(node)) {
+            cur = node->input_value(0);
+            continue;
+        }
+        if (const auto* tr = ov::as_type<const ov::op::v1::Transpose>(node)) {
+            if (tr->get_input_size() < 2U || !tr->input_value(0).get_partial_shape().is_static()) {
+                return false;
+            }
+            const auto* perm_const = ov::as_type<const ov::op::v0::Constant>(tr->get_input_node_ptr(1));
+            if (perm_const == nullptr) {
+                return false;
+            }
+            const auto perm = perm_const->cast_vector<int64_t>();
+            const auto& in_shape = tr->input_value(0).get_shape();
+            if (perm.size() != in_shape.size() || perm.size() < 2U) {
+                return false;
+            }
+            const size_t rank = perm.size();
+            for (size_t d = 0U; d + 2U < rank; ++d) {
+                if (in_shape[d] != 1U || perm[d] != static_cast<int64_t>(d)) {
+                    return false;
+                }
+            }
+            const auto second_last = static_cast<int64_t>(rank - 2U);
+            const auto last = static_cast<int64_t>(rank - 1U);
+            if (perm[rank - 2U] == last && perm[rank - 1U] == second_last) {
+                effective_nk = !effective_nk;
+            } else if (perm[rank - 2U] != second_last || perm[rank - 1U] != last) {
+                return false;
+            }
+            cur = tr->input_value(0);
+            continue;
+        }
+        if (ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v0::Unsqueeze>(node) || ov::is_type<ov::op::v0::Squeeze>(node)) {
+            if (!node->input_value(0).get_partial_shape().is_static() || !cur.get_partial_shape().is_static()) {
+                return false;
+            }
+            size_t in_d0 = 0U;
+            size_t in_d1 = 0U;
+            size_t out_d0 = 0U;
+            size_t out_d1 = 0U;
+            if (!strip_leading_ones_to_2d(node->input_value(0).get_shape(), in_d0, in_d1) || !strip_leading_ones_to_2d(cur.get_shape(), out_d0, out_d1) ||
+                in_d0 != out_d0 || in_d1 != out_d1) {
+                return false;
+            }
+            cur = node->input_value(0);
+            continue;
+        }
+        break;
+    }
+
+    const auto* w_const = ov::as_type<const ov::op::v0::Constant>(cur.get_node());
+    if (w_const == nullptr) {
+        return false;
+    }
+    const auto& w_shape = w_const->get_shape();
+    if (ov::shape_size(w_shape) != num_expert * hidden_size) {
+        return false;
+    }
+    size_t d0 = 0U;
+    size_t d1 = 0U;
+    if (!strip_leading_ones_to_2d(w_shape, d0, d1)) {
+        return false;
+    }
+    if (effective_nk) {
+        if (d0 != num_expert || d1 != hidden_size) {
+            return false;
+        }
+        out_nk = w_const->cast_vector<ov::float16>();
+        return out_nk.size() == num_expert * hidden_size;
+    }
+    if (d0 != hidden_size || d1 != num_expert) {
+        return false;
+    }
+    const auto kn = w_const->cast_vector<ov::float16>();
+    if (kn.size() != num_expert * hidden_size) {
+        return false;
+    }
+    out_nk.resize(num_expert * hidden_size);
+    for (size_t e = 0U; e < num_expert; ++e) {
+        for (size_t h = 0U; h < hidden_size; ++h) {
+            out_nk[(e * hidden_size) + h] = kn[(h * num_expert) + e];
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+cldnn::moe_les_router_desc extract_moe_les_router_desc(const ov::op::internal::MOECompressed& moe) {
+    const size_t num_expert = moe.get_config().num_expert;
+    const size_t top_k = moe.get_config().top_k;
+    const size_t hidden_size = moe.get_config().hidden_size;
+    if (num_expert == 0U || top_k == 0U || hidden_size == 0U || moe.get_input_size() < 3U) {
+        return {};
+    }
+
+    const auto router_indices_out = unwrap_les_passthrough(moe.input_value(2));
+    const auto* router = ov::as_type<const ov::intel_gpu::op::MoERouterFused>(router_indices_out.get_node());
+    if (router == nullptr || router_indices_out.get_index() != 1U) {
+        GPU_DEBUG_INFO << "MOE LES router extraction skipped for " << moe.get_friendly_name() << ": input 2 is not MoERouterFused output 1" << std::endl;
+        return {};
+    }
+    if (router->get_config().num_expert != num_expert || router->get_config().top_k != top_k) {
+        GPU_DEBUG_INFO << "MOE LES router extraction skipped for " << moe.get_friendly_name() << ": router config mismatch" << std::endl;
+        return {};
+    }
+
+    cldnn::moe_les_router_desc desc;
+    if (router->get_config().routing_type == ov::intel_gpu::op::MoERouterFused::RoutingType::SOFTMAX) {
+        desc.routing_type = cldnn::moe_les_routing_type::softmax;
+    } else if (router->get_config().routing_type == ov::intel_gpu::op::MoERouterFused::RoutingType::SIGMOID_BIAS) {
+        if (router->get_input_size() < 2U) {
+            return {};
+        }
+        const auto bias_out = unwrap_les_passthrough(router->input_value(1));
+        const auto* bias_const = ov::as_type<const ov::op::v0::Constant>(bias_out.get_node());
+        if (bias_const == nullptr || ov::shape_size(bias_const->get_shape()) != num_expert) {
+            GPU_DEBUG_INFO << "MOE LES router extraction skipped for " << moe.get_friendly_name() << ": non-constant SIGMOID_BIAS routing bias" << std::endl;
+            return {};
+        }
+        desc.routing_type = cldnn::moe_les_routing_type::sigmoid_bias;
+        desc.routing_bias = bias_const->cast_vector<float>();
+    } else {
+        return {};
+    }
+
+    const auto moe_hidden = unwrap_les_passthrough(moe.input_value(0));
+    const auto logits_out = unwrap_les_passthrough(router->input_value(0));
+    const auto* logits_node = logits_out.get_node();
+    bool gate_extracted = false;
+
+    if (logits_node != nullptr && !ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(logits_node)) {
+        if (const auto* fc = ov::as_type<const ov::intel_gpu::op::FullyConnected>(logits_node)) {
+            if (fc->get_input_size() >= 2U && unwrap_les_passthrough(fc->input_value(0)) == moe_hidden) {
+                bool bias_ok = true;
+                if (fc->get_input_size() >= 3U && !ov::is_type<ov::intel_gpu::op::Placeholder>(fc->get_input_node_ptr(2))) {
+                    const auto fc_bias_out = unwrap_les_passthrough(fc->input_value(2));
+                    const auto* fc_bias_const = ov::as_type<const ov::op::v0::Constant>(fc_bias_out.get_node());
+                    if (fc_bias_const == nullptr || ov::shape_size(fc_bias_const->get_shape()) != num_expert) {
+                        bias_ok = false;
+                    } else {
+                        desc.gate_linear_bias = fc_bias_const->cast_vector<float>();
+                    }
+                }
+                if (bias_ok) {
+                    gate_extracted = extract_2d_weight_nk(fc->input_value(1), fc->get_transpose_b(), num_expert, hidden_size, desc.gate_weights_nk);
+                }
+            }
+        } else if (const auto* mm = ov::as_type<const ov::op::v0::MatMul>(logits_node)) {
+            if (!mm->get_transpose_a() && mm->get_input_size() >= 2U && unwrap_les_passthrough(mm->input_value(0)) == moe_hidden) {
+                gate_extracted = extract_2d_weight_nk(mm->input_value(1), mm->get_transpose_b(), num_expert, hidden_size, desc.gate_weights_nk);
+            }
+        }
+    }
+
+    if (!gate_extracted) {
+        GPU_DEBUG_INFO << "MOE LES router extraction skipped for " << moe.get_friendly_name() << ": unsupported router gate projection" << std::endl;
+        return {};
+    }
+
+    if (const auto* rms = ov::as_type<const ov::op::internal::RMS>(moe_hidden.get_node())) {
+        const auto& rms_in_ps = rms->get_input_partial_shape(0);
+        if (rms_in_ps.rank().is_static() && rms_in_ps.rank().get_length() >= 1) {
+            const int64_t rank = rms_in_ps.rank().get_length();
+            int64_t axis = rms->get_axis();
+            if (axis < 0) {
+                axis += rank;
+            }
+            const auto& last_dim = rms_in_ps[rank - 1];
+            if (axis == rank - 1 && last_dim.is_static() && static_cast<size_t>(last_dim.get_length()) == hidden_size) {
+                if (!rms->get_elementwise_affine()) {
+                    desc.has_rms = true;
+                    desc.rms_eps = static_cast<float>(rms->get_epsilon());
+                    desc.rms_gamma.assign(hidden_size, 1.0F);
+                } else if (rms->get_input_size() >= 2U) {
+                    const auto gamma_out = unwrap_les_passthrough(rms->input_value(1));
+                    const auto* gamma_const = ov::as_type<const ov::op::v0::Constant>(gamma_out.get_node());
+                    if (gamma_const != nullptr) {
+                        const auto& g_shape = gamma_const->get_shape();
+                        if (!g_shape.empty() && ov::shape_size(g_shape) == hidden_size && g_shape.back() == hidden_size) {
+                            desc.has_rms = true;
+                            desc.rms_eps = static_cast<float>(rms->get_epsilon());
+                            desc.rms_gamma = gamma_const->cast_vector<float>();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     return desc;
 }
 
