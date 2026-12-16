@@ -225,6 +225,27 @@ void create_weightless_cache_attributes(const std::shared_ptr<const ov::Model>& 
 
     config.set_property(ov::intel_gpu::weightless_attr(cache_attr_map));
 }
+
+/// GPU_KV_CACHE_CODEC defines the cache format itself: an explicit KV cache precision / quantization mode set by the user
+/// (compile / core property or OV_* environment variable) conflicts with it.
+void check_kv_cache_codec_conflicts(const std::string& codec, const ov::AnyMap& user_props) {
+    if (codec == "NONE") {
+        return;
+    }
+    const std::string precision_key = ov::hint::kv_cache_precision.name();
+    for (const std::string& key :
+         {precision_key, std::string(ov::internal::key_cache_quant_mode.name()), std::string(ov::internal::value_cache_quant_mode.name())}) {
+        const auto it = user_props.find(key);
+        const bool from_property = it != user_props.end() && !(key == precision_key && it->second.as<ov::element::Type>() == ov::element::dynamic);
+        const bool from_env = !ov::util::getenv_string(("OV_" + key).c_str()).empty();
+        OPENVINO_ASSERT(!from_property && !from_env,
+                        "[GPU] GPU_KV_CACHE_CODEC=",
+                        codec,
+                        " conflicts with ",
+                        key,
+                        from_property ? " (property)" : " (environment variable OV_" + key + ")");
+    }
+}
 }  // namespace
 
 void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionConfig& config, const std::shared_ptr<RemoteContextImpl>& context) {
@@ -254,8 +275,11 @@ std::shared_ptr<ov::Model> Plugin::clone_and_transform_model(const std::shared_p
     // impacts value of use_onednn property. But in order to understand if there's an op of this type we have to run
     // common optimizations which may do subgraph fusion to LSTMSequence op. So basically, final value of use_onednn
     // property can be computed for transformed model only.
+    // User KV cache settings before the auto-detected kv_cache_precision below is written back as a user property.
+    const auto user_props = config.get_user_properties();
     auto config_copy = config.clone();
     config_copy.finalize(context.get(), model.get());
+    check_kv_cache_codec_conflicts(config_copy.get_kv_cache_codec(), user_props);
 
     // Propagate auto-detected kv_cache_precision from the pre-transformation finalize
     // to the original config. This is needed because model transformations may convert

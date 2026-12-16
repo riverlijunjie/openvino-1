@@ -4,6 +4,7 @@
 
 #include "openvino/op/paged_attention.hpp"
 
+#include "intel_gpu/op/sealkv_layout.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
@@ -141,6 +142,42 @@ static void CreatePagedAttentionExtensionOp(ProgramBuilder& p, const std::shared
         } else {
             prim.has_adaptive_rkv = false;
         }
+    }
+
+    const auto codec = ov::intel_gpu::op::parse_kv_cache_codec(p.get_config().get_kv_cache_codec());
+    if (codec.enabled()) {
+        const auto& info = p.get_engine().get_device_info();
+        std::string reason;
+        if (!has_rt_params) {
+            reason = "missing k_head_size/v_head_size/num_k_heads runtime info";
+        } else if (prim.has_alibi || prim.has_rotated_blocks || prim.has_score_aggregation || prim.has_xattention || prim.has_sink_input ||
+                   prim.has_adaptive_rkv || prim.has_token_type_ids || prim.has_qq_bias) {
+            reason = "alibi / cache rotation / score aggregation / XAttention / sinks / adaptive RKV / token_type_ids / qq_bias inputs";
+        } else if (prim.sliding_window != 0) {
+            reason = "sliding window";
+        } else if (!prim.write_kv_cache) {
+            reason = "write_kv_cache=false";
+        } else if (!prim.scale_val.has_value()) {
+            reason = "a non-constant scale";
+        } else if (prim.k_head_size != ov::intel_gpu::op::kSealKVHeadSize || prim.v_head_size != ov::intel_gpu::op::kSealKVHeadSize) {
+            reason = "head size " + std::to_string(prim.k_head_size) + "/" + std::to_string(prim.v_head_size) + " (only 128)";
+        } else if (prim.kv_heads_num == 0 || prim.heads_num % prim.kv_heads_num != 0 || prim.heads_num / prim.kv_heads_num > 8) {
+            reason = "GQA group " + std::to_string(prim.heads_num) + "/" + std::to_string(prim.kv_heads_num) + " (1..8 query heads per kv head)";
+        } else if (prim.num_outputs > 1) {
+            reason = "scores outputs";
+        } else if (info.arch < cldnn::gpu_arch::xe2 || !info.supports_intel_subgroups || !info.supports_intel_subgroups_short) {
+            reason = "this GPU (Xe2 with subgroups required)";
+        }
+        OPENVINO_ASSERT(reason.empty(),
+                        "[GPU] GPU_KV_CACHE_CODEC=",
+                        p.get_config().get_kv_cache_codec(),
+                        " is not supported with ",
+                        reason,
+                        " (PagedAttention ",
+                        op->get_friendly_name(),
+                        ")");
+        prim.sealkv_k_bits = codec.k_bits;
+        prim.sealkv_v_bits = codec.v_bits;
     }
 
     p.add_primitive(*op, prim);

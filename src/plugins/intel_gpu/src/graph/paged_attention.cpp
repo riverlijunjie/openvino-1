@@ -37,6 +37,27 @@ std::vector<layout> paged_attention_inst::calc_output_layouts(paged_attention_no
     data_layout.data_padding = padding();
 
     const auto key_cache_idx = cldnn::paged_attention::PagedAttentionInputIdx::KEY_CACHE;
+    if (desc->is_sealkv()) {
+        // SealKV pages: u8 [blocks, kv_heads, 4 * bits + 2, 64] per role (sealkv_layout.hpp).
+        const auto value_cache_idx = cldnn::paged_attention::PagedAttentionInputIdx::VALUE_CACHE;
+        for (const auto& [idx, bits] : {std::make_pair(key_cache_idx, desc->sealkv_k_bits), std::make_pair(value_cache_idx, desc->sealkv_v_bits)}) {
+            const auto& cache_layout = impl_param.get_input_layout(idx);
+            const auto& ps = cache_layout.get_partial_shape();
+            OPENVINO_ASSERT(cache_layout.data_type == ov::element::u8 && ps.rank().is_static() && ps.size() == 4,
+                            "[GPU][SealKV] expected an u8 rank-4 cache, got ",
+                            cache_layout.to_short_string());
+            const std::vector<int64_t> expected = {static_cast<int64_t>(desc->kv_heads_num), static_cast<int64_t>(4 * bits + 2), 64};
+            for (size_t d = 1; d < 4; d++) {
+                OPENVINO_ASSERT(ps[d].is_dynamic() || ps[d].get_length() == expected[d - 1],
+                                "[GPU][SealKV] unexpected cache shape ",
+                                ps,
+                                " for ",
+                                static_cast<int>(bits),
+                                "-bit pages");
+            }
+        }
+        return {data_layout};
+    }
     const auto& key_cache_ps = impl_param.get_input_layout(key_cache_idx).get_partial_shape();
     const auto& key_cache_quant_mode = impl_param.get_program().get_config().get_key_cache_quant_mode();
     const auto key_cache_dt = impl_param.get_program().get_config().get_kv_cache_precision();

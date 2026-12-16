@@ -8,6 +8,7 @@
 
 #if OV_GPU_WITH_OCL
     #include "impls/ocl_v2/sdpa/paged_attention_opt.hpp"
+    #include "impls/ocl_v2/sealkv/paged_attention_sealkv.hpp"
 #endif
 
 #if OV_GPU_WITH_CM
@@ -22,6 +23,8 @@ using namespace cldnn;
 const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<paged_attention>::get_implementations() {
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
         OV_GPU_CREATE_INSTANCE_OCL(ocl::PagedAttentionOpt, shape_types::any)
+        // After PagedAttentionOpt: a forced OCL impl type takes the first OCL entry without validation (unit tests).
+        OV_GPU_CREATE_INSTANCE_OCL(ocl::PagedAttentionSealKV, shape_types::any)
         OV_GPU_CREATE_INSTANCE_CM(cm::PagedAttentionImplementationManager, shape_types::any)
     };
 

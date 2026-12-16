@@ -60,6 +60,9 @@ struct PagedAttentionOpt : public ImplementationManager {
         };
 
         auto desc = node.as<paged_attention>().get_primitive();
+        if (desc->is_sealkv()) {
+            return false;
+        }
         if (desc->has_xattention) {
             GPU_DEBUG_TRACE_DETAIL << "validate_impl() - false because XAttention is not supported with ocl. " << std::endl;
             return false;

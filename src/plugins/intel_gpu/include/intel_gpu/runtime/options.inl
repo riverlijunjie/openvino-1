@@ -81,6 +81,7 @@ OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, dynamic_quantization_precompute
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, allow_bypass_xattn, true, "Allow bypass xattn execution if threshold >= 1.0.")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, weightless_attr, nullptr, "Used to configure ov::WeightlessCacheAttribute for constants that are not loaded from a .bin file. This typically applies to non-IR inputs (e.g., ORT)")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, pa_mixed_route_mode, std::string("split"), "Mixed route mode for CM paged attention. Supported values: multi, split")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, kv_cache_codec, std::string("NONE"), "KV cache codec of PagedAttention: NONE, SEALKV_K4V4, SEALKV_K4V2, SEALKV_K2V2 [EXPERIMENTAL]", [](const std::string& v) { return v == "NONE" || v == "SEALKV_K4V4" || v == "SEALKV_K4V2" || v == "SEALKV_K2V2"; })
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, moe_use_gpu_mask_gen_prefill, false, "MoE 3GEMM: generate routing masks on GPU instead of CPU for the grouped GEMM prefill path")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, moe_use_grouped_gemm_prefill, true, "MoE 3GEMM: use a single OneDNN grouped matmul per GEMM layer for the prefill path instead of the per-expert OneDNN matmul loop")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, moe_batched_gemv_threshold, 0, "MoE 3-GEMM: token count (<=) that selects the batched GEMV decode path instead of the prefill path. 0 picks the GEMV's own default (32, or a per-device value for u3 weights)")

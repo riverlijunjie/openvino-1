@@ -35,6 +35,12 @@ public:
             input_ports.insert(PagedAttentionInputIdx::ADAPTIVE_RKV_EVICTABLE_SIZES);
         }
 
+        // SealKV plans every step on the host from the block tables.
+        if (typed_desc()->is_sealkv()) {
+            input_ports.insert(PagedAttentionInputIdx::BLOCK_INDICES);
+            input_ports.insert(PagedAttentionInputIdx::BLOCK_INDICES_BEGINS);
+        }
+
         return input_ports;
     }
 
@@ -86,6 +92,17 @@ public:
     memory::ptr adaptive_rkv_diversity_block_set_indices_begins_memory_ptr() const { return input_memory_ptr(PagedAttentionInputIdx::ADAPTIVE_RKV_DIVERSITY_BLOCK_SET_INDICES_BEGINS); }
     memory::ptr qq_bias_memory_ptr() const { return input_memory_ptr(PagedAttentionInputIdx::QQ_BIAS); }
     memory::ptr qq_bias_begins_memory_ptr() const { return input_memory_ptr(PagedAttentionInputIdx::QQ_BIAS_BEGINS); }
+
+    /// Cross-step SealKV state (host shadow table + dense pool) owned by the layer, not by its (replaceable) impl.
+    std::shared_ptr<void>& sealkv_state() {
+        return m_sealkv_state;
+    }
+    const std::shared_ptr<void>& sealkv_state() const {
+        return m_sealkv_state;
+    }
+
+private:
+    std::shared_ptr<void> m_sealkv_state;
 };
 
 using paged_attention_inst = typed_primitive_inst<paged_attention>;

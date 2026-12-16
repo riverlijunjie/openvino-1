@@ -71,7 +71,9 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/pa_kv_reorder.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_qsa_indexer.hpp"
 #include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
@@ -97,6 +99,7 @@
 #include "transformations/common_optimizations/moe_op_fusion.hpp"
 #include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_paged_qsa_indexer_inputs.hpp"
+#include "plugin/transformations/convert_paged_sealkv_inputs.hpp"
 #include "plugin/transformations/convert_paged_sparse_attn_inputs.hpp"
 #include "plugin/transformations/convert_sparse_attention.hpp"
 #include "plugin/transformations/convert_stridedslices_to_variadicsplit.hpp"
@@ -711,6 +714,43 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
         return !needs_decomposition(node);
     });
     manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>();
+}
+
+/// Model-level gate of GPU_KV_CACHE_CODEC (SealKV): true when the PagedAttention caches are to be laid out as SealKV
+/// pages, false for models without any KV cache (the codec is ignored). Throws for unsupported models.
+bool check_sealkv_model(const ov::Model& model, const std::string& codec) {
+    size_t pa_count = 0;
+    auto fail = [&codec](const std::string& reason) {
+        OPENVINO_THROW("[GPU] GPU_KV_CACHE_CODEC=", codec, " is not supported with ", reason);
+    };
+    for (const auto& node : model.get_ordered_ops()) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            pa_count++;
+        } else if (ov::is_type<ov::op::internal::PagedSparseAttention>(node)) {
+            fail("PagedSparseAttention");
+        } else if (ov::is_type<ov::op::internal::PaKVReorder>(node)) {
+            fail("KV cache reordering (PaKVReorder)");
+        } else if (ov::is_type<ov::op::internal::PagedQSAIndexer>(node)) {
+            fail("PagedQSAIndexer");
+        }
+    }
+    for (const auto& param : model.get_parameters()) {
+        const auto& name = param->get_friendly_name();
+        if (name == "xattention_block_size") {
+            fail("XAttention");
+        }
+        if (name.rfind("block_indices.", 0) == 0) {
+            fail("per-layer block_indices inputs");
+        }
+    }
+    if (pa_count == 0) {
+        if (!model.get_variables().empty()) {
+            fail("stateful (non-PagedAttention) models");
+        }
+        GPU_DEBUG_LOG << "kv_cache_codec ignored: model has no KV cache" << std::endl;
+        return false;
+    }
+    return true;
 }
 }  // namespace
 
@@ -1388,9 +1428,16 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // PagedSparseAttention caches use the sparse attention page layout (see sparse_kv_quant.hpp), not the
         // PagedAttention one: the ConvertPagedAttnInputs instance above skips them and ConvertPagedSparseAttnInputs, the
         // same pass with the sparse layout, lays them out. The op is then lowered by CreatePagedSparseAttentionOp.
-        pass_config->set_callback<ov::pass::ConvertPagedAttnInputs>([](const std::shared_ptr<const ov::Node>& node) {
-            return ov::is_type<ov::op::internal::PagedSparseAttention>(node);
+        // With a SealKV codec the PagedAttentionExtension caches are laid out by ConvertPagedSealKVInputs instead.
+        const auto sealkv_codec = ov::intel_gpu::op::parse_kv_cache_codec(config.get_kv_cache_codec());
+        const bool sealkv = sealkv_codec.enabled() && check_sealkv_model(*func, config.get_kv_cache_codec());
+        pass_config->set_callback<ov::pass::ConvertPagedAttnInputs>([sealkv](const std::shared_ptr<const ov::Node>& node) {
+            return ov::is_type<ov::op::internal::PagedSparseAttention>(node) || (sealkv && ov::is_type<ov::op::PagedAttentionExtension>(node));
         });
+        if (sealkv) {
+            pass_config->set_callback<ov::intel_gpu::ConvertPagedSealKVInputs>(ov::intel_gpu::ConvertPagedSealKVInputs::skip);
+            manager.register_pass<ov::intel_gpu::ConvertPagedSealKVInputs>(sealkv_codec);
+        }
         pass_config->set_callback<ov::intel_gpu::ConvertPagedSparseAttnInputs>(ov::intel_gpu::ConvertPagedSparseAttnInputs::skip);
         ov::intel_gpu::ConvertPagedSparseAttnInputs::CacheConfig sparse_cache_config;
         sparse_cache_config.precision = config.get_kv_cache_precision();

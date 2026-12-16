@@ -69,6 +69,11 @@ struct paged_attention : public primitive_base<paged_attention> {
         return num_outputs >= 2;
     }
 
+    /// SealKV compressed caches (GPU_KV_CACHE_CODEC != NONE): key/value bits per value, 0 = regular caches.
+    bool is_sealkv() const {
+        return sealkv_k_bits != 0;
+    }
+
     size_t hash() const override {
         size_t seed = primitive::hash();
         seed = hash_combine(seed, k_head_size);
@@ -89,6 +94,10 @@ struct paged_attention : public primitive_base<paged_attention> {
             seed = hash_combine(seed, scale_val.value());
         }
         seed = hash_combine(seed, is_key_by_channel);
+        if (is_sealkv()) {
+            seed = hash_combine(seed, sealkv_k_bits);
+            seed = hash_combine(seed, sealkv_v_bits);
+        }
 
         return seed;
     }
@@ -105,7 +114,8 @@ struct paged_attention : public primitive_base<paged_attention> {
                sliding_window == rhs_casted.sliding_window && has_score_aggregation == rhs_casted.has_score_aggregation &&
                has_xattention == rhs_casted.has_xattention && has_sink_input == rhs_casted.has_sink_input && has_adaptive_rkv == rhs_casted.has_adaptive_rkv &&
                has_token_type_ids == rhs_casted.has_token_type_ids && has_qq_bias == rhs_casted.has_qq_bias && write_kv_cache == rhs_casted.write_kv_cache &&
-               scale_val.value_or(1.0F) == rhs_casted.scale_val.value_or(1.0F) && is_key_by_channel == rhs_casted.is_key_by_channel;
+               scale_val.value_or(1.0F) == rhs_casted.scale_val.value_or(1.0F) && is_key_by_channel == rhs_casted.is_key_by_channel &&
+               sealkv_k_bits == rhs_casted.sealkv_k_bits && sealkv_v_bits == rhs_casted.sealkv_v_bits;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -132,6 +142,8 @@ struct paged_attention : public primitive_base<paged_attention> {
             ob << false;
         }
         ob << is_key_by_channel;
+        ob << sealkv_k_bits;
+        ob << sealkv_v_bits;
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -161,6 +173,8 @@ struct paged_attention : public primitive_base<paged_attention> {
             scale_val = std::optional<float>();
         }
         ib >> is_key_by_channel;
+        ib >> sealkv_k_bits;
+        ib >> sealkv_v_bits;
     }
 
     std::optional<float> scale_val;
@@ -179,5 +193,7 @@ struct paged_attention : public primitive_base<paged_attention> {
     bool is_key_by_channel = false;
     bool has_qq_bias = false;
     bool write_kv_cache = true;
+    uint8_t sealkv_k_bits = 0;
+    uint8_t sealkv_v_bits = 0;
 };
 }  // namespace cldnn

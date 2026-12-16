@@ -83,6 +83,11 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rope_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv/paged_attention_sealkv.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv/paged_attention_sealkv.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv/sealkv_shadow.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv/sealkv_shadow.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv/sealkv_state.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/paged_attention_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/paged_attention_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_base.cpp
@@ -178,6 +183,12 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_copy.cl
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv_attn_decode.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv_attn_multi.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv_attn_reduce.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv_common.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv_kv_write.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sealkv_seal.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_micro.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_ref.cl
