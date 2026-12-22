@@ -130,7 +130,7 @@ struct kernel_arguments_data {
 };
 
 /// The memory slot a buffer argument is bound from. The OpenCL and Level Zero runtimes both set the arguments of a kernel
-/// from it, so they cannot read different slots.
+/// from it, so they cannot read different slots, and a caller can rely on it to tell which memory a kernel argument binds.
 /// nullptr for a scalar, a local memory size or an index out of range; the slot itself may hold no memory.
 inline const memory::cptr* get_arg_memory(const argument_desc& arg, const kernel_arguments_data& data) {
     using Types = argument_desc::Types;
