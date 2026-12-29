@@ -72,6 +72,8 @@ private:
 
 class primitive_inst;
 class ICompilationContext;
+class ssep_manager;
+struct ssep_stats;
 #ifdef GPU_DEBUG_CONFIG
 class buffer_inspect_gpu_context;
 #endif
@@ -266,6 +268,9 @@ public:
         return _mp_channel;
     }
 
+    /// Steady-State Execution Plan statistics, nullptr when SSEP is not used by this network
+    const ssep_stats* get_ssep_stats() const;
+
     std::shared_ptr<ShapePredictor> get_shape_predictor() { return _shape_predictor; }
     void set_shape_predictor(std::shared_ptr<ShapePredictor> shape_predictor) { _shape_predictor = shape_predictor; }
 
@@ -282,6 +287,8 @@ private:
     engine& _engine;
     stream::ptr _stream;
     record_replay_session::ptr _record_replay_session = nullptr;
+    std::unique_ptr<ssep_manager> _ssep;
+    friend class ssep_manager;
     std::unique_ptr<memory_pool> _memory_pool;
     bool _internal;
     bool _is_primary_stream;

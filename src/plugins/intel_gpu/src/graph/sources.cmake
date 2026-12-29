@@ -242,6 +242,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/sparse_fill_empty_rows_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/sparse_pa_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/sparse_sdpa_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/ssep_manager.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/stateless_kv_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/stft_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/strided_slice_inst.h
@@ -411,6 +412,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sparse_fill_empty_rows.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sparse_pa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sparse_sdpa.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ssep_manager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/stateless_kv.cpp
     ${CMAKE_CURRENT_LIST_DIR}/stft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/strided_slice.cpp

@@ -688,6 +688,27 @@ protected:
 
         if (!instance.can_be_optimized()) {
             try {
+                if (auto* tap = stream.get_dispatch_tap()) {
+                    // SSEP capture: the primitive bypasses the plugin stream, so it is recorded as an opaque command.
+                    // dnnl::memory only wraps raw pointers: pin every buffer the primitive can bind.
+                    std::vector<memory::cptr> pinned;
+                    for (size_t i = 0; i < instance.dependencies().size(); ++i) {
+                        if (auto mem = instance.dep_memory_ptr(i)) {
+                            pinned.push_back(std::move(mem));
+                        }
+                    }
+                    for (size_t i = 0; i < instance.outputs_memory_count(); ++i) {
+                        if (auto mem = instance.output_memory_ptr(i)) {
+                            pinned.push_back(std::move(mem));
+                        }
+                    }
+                    for (const auto& mem : instance.get_intermediates_memories()) {
+                        if (mem) {
+                            pinned.push_back(mem);
+                        }
+                    }
+                    tap->on_onednn(_prim, _args[net_id], std::move(pinned));
+                }
                 _prim.execute(stream.get_onednn_stream(), _args[net_id]);
             } catch (dnnl::error& err) {
                 OPENVINO_THROW("[", instance.id(), "] ", err.what());

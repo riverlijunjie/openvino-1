@@ -30,7 +30,13 @@ public:
         if (_task_keys.find(key) == _task_keys.end()) {
             if (_task_executor != nullptr) {
                 _task_keys.insert({key, promise->get_future()});
-                _task_executor->run([task, promise] {
+                _submitted++;
+                _task_executor->run([this, task, promise] {
+                    // Counts the task as completed even if it throws
+                    struct completion_guard {
+                        std::atomic<size_t>& completed;
+                        ~completion_guard() { completed++; }
+                    } guard{_completed};
                     task();
                     promise->set_value();
                 });
@@ -76,6 +82,16 @@ public:
         }
     }
 
+    size_t pending_count() const override {
+        const size_t completed = _completed.load();
+        const size_t submitted = _submitted.load();
+        return submitted > completed ? submitted - completed : 0;
+    }
+
+    size_t completed_count() const override {
+        return _completed.load();
+    }
+
     void wait_all() override {
         for (auto&& key_future : _task_keys) {
             if (key_future.second.valid()) {
@@ -90,6 +106,8 @@ private:
     std::recursive_mutex _mutex;
     std::unordered_map<kernel_impl_params, std::future<void>, kernel_impl_params::Hasher> _task_keys;
     std::atomic_bool _stop_compilation{false};
+    std::atomic<size_t> _submitted{0};
+    std::atomic<size_t> _completed{0};
 };
 
 std::shared_ptr<ICompilationContext> ICompilationContext::create(ov::threading::IStreamsExecutor::Config task_executor_config) {

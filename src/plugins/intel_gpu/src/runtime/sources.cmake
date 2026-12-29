@@ -51,6 +51,8 @@ set(GPU_RUNTIME_OCL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ocl/ocl_kernel_builder.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ocl/ocl_memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ocl/ocl_memory.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ocl/ocl_step_plan.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ocl/ocl_step_plan.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ocl/ocl_stream.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ocl/ocl_stream.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ocl/ocl_user_event.cpp

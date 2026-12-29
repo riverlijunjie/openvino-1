@@ -38,6 +38,21 @@ static inline cldnn::event::ptr create_event(stream& stream, size_t bytes_count,
     return need_user_event ? nullptr : stream.create_base_event();
 }
 
+namespace {
+// copy_from(memory&) may delegate to copy_from(void*) or copy_to(void*) with a device pointer: the outer call reports
+// the device copy, the delegated one must not be reported as a host access
+thread_local int tap_suppressed = 0;
+struct suppress_tap {
+    suppress_tap() { ++tap_suppressed; }
+    ~suppress_tap() { --tap_suppressed; }
+    suppress_tap(const suppress_tap&) = delete;
+    suppress_tap& operator=(const suppress_tap&) = delete;
+};
+dispatch_tap* tap_of(const stream& stream) {
+    return tap_suppressed != 0 ? nullptr : stream.get_dispatch_tap();
+}
+}  // namespace
+
 static int get_cl_map_type(mem_lock_type type) {
     switch (type) {
         case mem_lock_type::read:
@@ -67,7 +82,8 @@ gpu_buffer::gpu_buffer(ocl_engine* engine,
 void* gpu_buffer::lock(const stream& stream, mem_lock_type type) {
     const auto& cl_stream = downcast<const ocl_stream>(stream);
     std::lock_guard<std::mutex> locker(_mutex);
-    if (0 == _lock_count && size() != 0) {
+    const bool maps = 0 == _lock_count && size() != 0;
+    if (maps) {
         try {
              _mapped_ptr = cl_stream.get_cl_queue().enqueueMapBuffer(_buffer, CL_TRUE, get_cl_map_type(type), 0, size());
         } catch (cl::Error const& err) {
@@ -75,6 +91,9 @@ void* gpu_buffer::lock(const stream& stream, mem_lock_type type) {
         }
     }
     _lock_count++;
+    if (auto* tap = tap_of(stream)) {
+        tap->on_lock(*this, type, _mapped_ptr, maps);
+    }
     return _mapped_ptr;
 }
 
@@ -83,6 +102,9 @@ void gpu_buffer::unlock(const stream& stream) {
     std::lock_guard<std::mutex> locker(_mutex);
     _lock_count--;
     if (0 == _lock_count && _mapped_ptr != nullptr) {
+        if (auto* tap = tap_of(stream)) {
+            tap->on_unlock(*this, _mapped_ptr);
+        }
         try {
             cl::Event ev;
             cl_stream.get_cl_queue().enqueueUnmapMemObject(_buffer, _mapped_ptr, nullptr, &ev);
@@ -104,6 +126,12 @@ event::ptr gpu_buffer::fill(stream& stream, unsigned char pattern, const std::ve
         return nullptr;
     }
     auto& cl_stream = downcast<ocl_stream>(stream);
+    if (auto* tap = tap_of(stream)) {
+        tap->on_fill(*this, pattern, size());
+        if (blocking) {
+            tap->on_host_sync("blocking fill");
+        }
+    }
     auto ev = stream.create_base_event();
     auto& ev_ocl = downcast<ocl_event>(ev.get())->get();
     auto dep_ev_ocl = utils::get_cl_events(dep_events);
@@ -148,6 +176,12 @@ event::ptr gpu_buffer::copy_from(stream& stream, const void* data_ptr, size_t sr
     auto* cl_stream = downcast<ocl_stream>(&stream);
     auto* cl_event = blocking ? nullptr : &downcast<ocl_event>(result_event.get())->get();
     const auto* src_ptr = reinterpret_cast<const char*>(data_ptr) + src_offset;
+    if (auto* tap = tap_of(stream)) {
+        tap->on_host_write(*this, dst_offset, src_ptr, size);
+        if (blocking) {
+            tap->on_host_sync("blocking host-to-device copy");
+        }
+    }
 
     TRY_CATCH_CL_ERROR(cl_stream->get_cl_queue().enqueueWriteBuffer(_buffer, blocking, dst_offset, size, src_ptr, nullptr, cl_event))
 
@@ -162,6 +196,13 @@ event::ptr gpu_buffer::copy_from(stream& stream, const memory& src_mem, size_t s
 
     check_boundaries(src_mem.size(), src_offset, _bytes_count, dst_offset, size, "gpu_buffer::copy_from(memory&)");
 
+    if (auto* tap = tap_of(stream)) {
+        tap->on_copy(*this, dst_offset, src_mem, src_offset, size);
+        if (blocking) {
+            tap->on_host_sync("blocking device copy");
+        }
+    }
+    suppress_tap no_nested_reports;
     switch (src_mem.get_allocation_type()) {
         case allocation_type::usm_host:
         case allocation_type::usm_shared:
@@ -200,6 +241,9 @@ event::ptr gpu_buffer::copy_to(stream& stream, void* data_ptr, size_t src_offset
 
     check_boundaries(_bytes_count, src_offset, SIZE_MAX, dst_offset, size, "gpu_buffer::copy_to(void*)");
 
+    if (auto* tap = tap_of(stream)) {
+        tap->on_host_read(*this, size, blocking);
+    }
     auto* cl_stream = downcast<ocl_stream>(&stream);
     auto* cl_event = blocking ? nullptr : &downcast<ocl_event>(result_event.get())->get();
     auto* dst_ptr = reinterpret_cast<char*>(data_ptr) + dst_offset;
@@ -323,6 +367,10 @@ event::ptr gpu_image2d::fill(stream& stream, unsigned char pattern, const std::v
         return nullptr;
     }
     auto& cl_stream = downcast<ocl_stream>(stream);
+    if (auto* tap = tap_of(stream)) {
+        tap->on_fill(*this, pattern, size());
+        tap->on_host_sync("image fill");
+    }
     auto ev = stream.create_base_event();
     auto& ev_ocl = downcast<ocl_event>(ev.get())->get();
     auto dep_ev_ocl = utils::get_cl_events(dep_events);
@@ -349,6 +397,9 @@ event::ptr gpu_image2d::fill(stream& stream, unsigned char pattern, const std::v
 void* gpu_image2d::lock(const stream& stream, mem_lock_type type) {
     const auto& cl_stream = downcast<const ocl_stream>(stream);
     std::lock_guard<std::mutex> locker(_mutex);
+    if (auto* tap = tap_of(stream)) {
+        tap->on_lock(*this, type, nullptr, true);
+    }
     if (0 == _lock_count) {
         try {
             _mapped_ptr = cl_stream.get_cl_queue()
@@ -409,6 +460,9 @@ event::ptr gpu_image2d::copy_from(stream& stream, const void* data_ptr, size_t s
     auto* cl_stream = downcast<ocl_stream>(&stream);
     auto* cl_event = blocking ? nullptr : &downcast<ocl_event>(result_event.get())->get();
     const auto* src_ptr = reinterpret_cast<const char*>(data_ptr) + src_offset;
+    if (auto* tap = tap_of(stream)) {
+        tap->on_host_write(*this, dst_offset, src_ptr, size);
+    }
 
     TRY_CATCH_CL_ERROR(
         cl_stream->get_cl_queue().enqueueWriteImage(_buffer, blocking, {0, 0, 0}, {_width, _height, 1}, _row_pitch, _slice_pitch, src_ptr, nullptr, cl_event));
@@ -430,6 +484,9 @@ event::ptr gpu_image2d::copy_from(stream& stream, const memory& src_mem, size_t 
     auto* cl_stream = downcast<ocl_stream>(&stream);
     auto* cl_event = &downcast<ocl_event>(result_event.get())->get();
     const auto* cl_image_mem = downcast<const gpu_image2d>(&src_mem);
+    if (auto* tap = tap_of(stream)) {
+        tap->on_copy(*this, dst_offset, src_mem, src_offset, size);
+    }
 
     TRY_CATCH_CL_ERROR(
         cl_stream->get_cl_queue().enqueueCopyImage(cl_image_mem->get_buffer(), get_buffer(), {0, 0, 0}, {0, 0, 0}, {_width, _height, 1}, nullptr, cl_event));
@@ -453,6 +510,9 @@ event::ptr gpu_image2d::copy_to(stream& stream, void* data_ptr, size_t src_offse
     auto* cl_stream = downcast<ocl_stream>(&stream);
     auto* cl_event = blocking ? nullptr : &downcast<ocl_event>(result_event.get())->get();
     auto* dst_ptr = reinterpret_cast<char*>(data_ptr) + dst_offset;
+    if (auto* tap = tap_of(stream)) {
+        tap->on_host_read(*this, size, blocking);
+    }
 
     TRY_CATCH_CL_ERROR(
         cl_stream->get_cl_queue().enqueueReadImage(_buffer, blocking, {0, 0, 0}, {_width, _height, 1}, _row_pitch, _slice_pitch, dst_ptr, nullptr, cl_event));
@@ -537,6 +597,7 @@ gpu_usm::gpu_usm(ocl_engine* engine, const layout& layout, allocation_type type)
 
 void* gpu_usm::lock(const stream& stream, mem_lock_type type) {
     std::lock_guard<std::mutex> locker(_mutex);
+    const bool syncs = 0 == _lock_count && get_allocation_type() == allocation_type::usm_device && _bytes_count != 0;
     if (0 == _lock_count) {
         const auto& cl_stream = downcast<const ocl_stream>(stream);
         if (get_allocation_type() == allocation_type::usm_device && _bytes_count == 0) {
@@ -563,6 +624,9 @@ void* gpu_usm::lock(const stream& stream, mem_lock_type type) {
         }
     }
     _lock_count++;
+    if (auto* tap = tap_of(stream)) {
+        tap->on_lock(*this, type, _mapped_ptr, syncs);
+    }
     return _mapped_ptr;
 }
 
@@ -571,6 +635,9 @@ void gpu_usm::unlock(const stream& stream) {
     OPENVINO_ASSERT(_lock_count != 0, "[GPU] Trying to unlock an already unlocked buffer");
     _lock_count--;
     if (0 == _lock_count) {
+        if (auto* tap = tap_of(stream)) {
+            tap->on_unlock(*this, _mapped_ptr);
+        }
         if (get_allocation_type() == allocation_type::usm_device && _bytes_count != 0) {
             if (_copy_back_to_device) {
                 const auto& cl_stream = downcast<const ocl_stream>(stream);
@@ -594,6 +661,12 @@ event::ptr gpu_usm::fill(stream& stream, unsigned char pattern, const std::vecto
         return nullptr;
     }
     auto& cl_stream = downcast<ocl_stream>(stream);
+    if (auto* tap = tap_of(stream)) {
+        tap->on_fill(*this, pattern, _bytes_count);
+        if (blocking) {
+            tap->on_host_sync("blocking fill");
+        }
+    }
     auto ev = stream.create_base_event();
     auto& ev_ocl = downcast<ocl_event>(ev.get())->get();
     auto dep_ev_ocl = utils::get_cl_events(dep_events);
@@ -632,6 +705,12 @@ event::ptr gpu_usm::copy_from(stream& stream, const void* data_ptr, size_t src_o
     auto* cl_event = blocking ? nullptr : &downcast<ocl_event>(result_event.get())->get();
     const auto* src_ptr = reinterpret_cast<const char*>(data_ptr) + src_offset;
     auto* dst_ptr = reinterpret_cast<char*>(buffer_ptr()) + dst_offset;
+    if (auto* tap = tap_of(stream)) {
+        tap->on_host_write(*this, dst_offset, src_ptr, size);
+        if (blocking) {
+            tap->on_host_sync("blocking host-to-device copy");
+        }
+    }
 
     TRY_CATCH_CL_ERROR(cl_stream->get_usm_helper().enqueue_memcpy(cl_stream->get_cl_queue(), dst_ptr, src_ptr, size, blocking, nullptr, cl_event));
 
@@ -648,6 +727,17 @@ event::ptr gpu_usm::copy_from(stream& stream, const memory& src_mem, size_t src_
 
     auto* cl_stream = downcast<ocl_stream>(&stream);
     auto* cl_event = blocking ? nullptr : &downcast<ocl_event>(result_event.get())->get();
+    // A source in plain host memory is staged through a host copy below, which reports itself as a host write
+    const bool device_src = src_mem.get_allocation_type() == allocation_type::cl_mem || memory_capabilities::is_usm_type(src_mem.get_allocation_type());
+    if (device_src) {
+        if (auto* tap = tap_of(stream)) {
+            tap->on_copy(*this, dst_offset, src_mem, src_offset, size);
+            if (blocking) {
+                tap->on_host_sync("blocking device copy");
+            }
+        }
+    }
+    std::unique_ptr<suppress_tap> no_nested_reports = device_src ? std::make_unique<suppress_tap>() : nullptr;
 
     if (src_mem.get_allocation_type() == allocation_type::cl_mem) {
         const auto* cl_mem_buffer = downcast<const gpu_buffer>(&src_mem);
@@ -681,6 +771,9 @@ event::ptr gpu_usm::copy_to(stream& stream, void* data_ptr, size_t src_offset, s
 
     check_boundaries(_bytes_count, src_offset, SIZE_MAX, dst_offset, size, "gpu_usm::copy_to(void*)");
 
+    if (auto* tap = tap_of(stream)) {
+        tap->on_host_read(*this, size, blocking);
+    }
     auto* cl_stream = downcast<ocl_stream>(&stream);
     auto* cl_event = blocking ? nullptr : &downcast<ocl_event>(result_event.get())->get();
     const auto* src_ptr = reinterpret_cast<const char*>(buffer_ptr()) + src_offset;

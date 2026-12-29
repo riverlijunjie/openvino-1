@@ -20,6 +20,10 @@ public:
     virtual bool is_stopped() = 0;
     virtual void cancel() = 0;
     virtual void wait_all() = 0;
+    /// Tasks that were pushed and have not finished yet
+    virtual size_t pending_count() const { return 0; }
+    /// Number of finished tasks; grows monotonically
+    virtual size_t completed_count() const { return 0; }
 
     static std::shared_ptr<ICompilationContext> create(ov::threading::IStreamsExecutor::Config task_executor_config);
 };

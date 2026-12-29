@@ -148,6 +148,16 @@ static constexpr Property<bool, PropertyMutability::RW> enable_sdpa_micro{"GPU_E
 static constexpr Property<bool, PropertyMutability::RW> use_cm{"GPU_USE_CM"};
 static constexpr Property<bool, PropertyMutability::RW> enable_zero_copy_cache_load{"GPU_ENABLE_ZERO_COPY_CACHE_LOAD"};
 static constexpr Property<bool, PropertyMutability::RW> record_replay{"GPU_RECORD_REPLAY"};
+/// Steady-State Execution Plan (SSEP): 0 - off, 1 - capture steady decode steps and replay them on the OpenCL runtime,
+/// 2 - as 1, plus a periodic shadow check of the plan against a normal step (see ssep_shadow_period)
+static constexpr Property<int32_t, PropertyMutability::RW> ssep{"GPU_SSEP"};
+/// SSEP logging: 0 - none, 1 - state changes and a summary at network destruction, 2 - every step
+static constexpr Property<int32_t, PropertyMutability::RW> ssep_verbose{"GPU_SSEP_VERBOSE"};
+/// SSEP replay calls clFlush after this many commands (0 - only at the end of the step)
+static constexpr Property<int32_t, PropertyMutability::RW> ssep_flush_interval{"GPU_SSEP_FLUSH_INTERVAL"};
+static constexpr Property<int32_t, PropertyMutability::RW> ssep_replay_pace_ns{"GPU_SSEP_REPLAY_PACE_NS"};
+/// With GPU_SSEP=2, every this many replays one step runs normally and its capture is compared with the plan
+static constexpr Property<int32_t, PropertyMutability::RW> ssep_shadow_period{"GPU_SSEP_SHADOW_PERIOD"};
 
 /**
  * @brief [EXPERIMENTAL] Enables MLIR-based Graph Compiler execution for supported subgraphs.

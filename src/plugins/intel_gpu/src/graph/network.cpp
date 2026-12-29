@@ -3,6 +3,7 @@
 //
 
 #include "intel_gpu/graph/network.hpp"
+#include "ssep_manager.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -300,6 +301,12 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
     preallocate_shape_info_buffers();
     add_default_output_chains();
     prepare_record_replay();
+    std::string ssep_unsupported;
+    if (ssep_manager::is_supported(*this, ssep_unsupported)) {
+        _ssep = std::make_unique<ssep_manager>(*this);
+    } else if (get_config().get_ssep() > 0 && get_config().get_ssep_verbose() > 0 && !_internal) {
+        std::cout << "[SSEP] net " << net_id << ": not used: " << ssep_unsupported << std::endl;
+    }
 #ifdef ENABLE_MLIR_FOR_GPU
     if (ov::intel_gpu::mlir::MLIRGpuRuntime::create) {
         _gc_runtime = ov::intel_gpu::mlir::MLIRGpuRuntime::create(*_stream, _engine);
@@ -331,6 +338,8 @@ network::~network() {
     if (_stream != nullptr) {
         _stream->finish();
     }
+    // Plans hold memory and kernels of this network
+    _ssep.reset();
 
     _memory_pool->clear_pool_for_network(net_id);
     std::string dump_path = GPU_DEBUG_VALUE_OR(get_config().get_dump_profiling_data_path(), "");
@@ -998,6 +1007,9 @@ void network::reset_output_remote_memory_ptrs() {
 }
 
 void network::invalidate_ext_block_compute_nodes(const primitive_id& output_id) {
+    if (_ssep) {
+        _ssep->invalidate("output memory block changed");
+    }
     // Walk backward from the output node through optimized single-dependency
     // predecessors until we reach the compute node (the first non-optimized one).
     // Clear its _outputs[0] so that prepare_primitive's null-check triggers
@@ -1058,6 +1070,9 @@ void network::release_user_output_memory(const primitive_id& id) {
     }
     const auto bound = std::move(bound_it->second);
     _bound_user_output_memory.erase(bound_it);
+    if (_ssep) {
+        _ssep->invalidate("user output memory released");
+    }
 
     auto chain_it = _remote_output_chains.find(id);
     if (chain_it != _remote_output_chains.end()) {
@@ -1402,7 +1417,14 @@ std::unique_ptr<primitive_impl> network::take_static_impl_created_ahead(const ke
     return impl;
 }
 
+const ssep_stats* network::get_ssep_stats() const {
+    return _ssep ? &_ssep->get_stats() : nullptr;
+}
+
 void network::execute_impl(const std::vector<event::ptr>& events) {
+    if (_ssep && _ssep->try_replay(events)) {
+        return;
+    }
     bool is_recording = false;
     if (_record_replay_session) {
         if (_record_replay_session->replay(events, _exec_order)) {
@@ -1411,6 +1433,7 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         _record_replay_session->begin_recording(events);
         is_recording = true;
     }
+    const bool ssep_capture = _ssep && _ssep->begin_step();
     try {
         set_arguments();
         _static_impls_ahead_predicted.clear();
@@ -1436,7 +1459,13 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
                 inst->add_dep_events(events);
             }
 
+            if (ssep_capture) {
+                _ssep->on_prepare(*inst);
+            }
             inst->prepare_primitive();
+            if (ssep_capture) {
+                _ssep->on_execute(*inst);
+            }
             inst->execute();
 
             executed_prims++;
@@ -1445,6 +1474,9 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
             }
         }
     } catch (...) {
+        if (_ssep) {
+            _ssep->end_step(false);
+        }
         if (is_recording) {
             _record_replay_session->end_recording();
             _record_replay_session->invalidate();
@@ -1459,6 +1491,9 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     // provide proper event to execution. Flushing pipeline should prevent this kind of issues.
     // In scenarios with a big number of very small networks it can provide performance drop.
     get_stream().flush();
+    if (_ssep) {
+        _ssep->end_step(true);
+    }
 
     // Reset all flags for the next execution
     for (auto& inst : _exec_order) {
@@ -1469,6 +1504,9 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
 void network::invalidate_recording() {
     if (_record_replay_session) {
         _record_replay_session->invalidate();
+    }
+    if (_ssep) {
+        _ssep->invalidate("bindings changed");
     }
 }
 

@@ -9,6 +9,7 @@
 #include "kernel_args.hpp"
 #include "execution_config.hpp"
 #include "command_recorder.hpp"
+#include "dispatch_tap.hpp"
 
 #include <memory>
 #include <vector>
@@ -83,6 +84,14 @@ public:
 
     static SyncMethods get_expected_sync_method(const ExecutionConfig& config);
 
+    /// Installs a passive observer of every enqueue, host sync and host memory access on this stream (SSEP capture).
+    /// nullptr removes it. Not thread safe: install it only while one thread uses the stream.
+    void set_dispatch_tap(dispatch_tap* tap) { m_tap = tap; }
+    dispatch_tap* get_dispatch_tap() const { return m_tap; }
+    /// A recorder that turns the commands of one step into a replayable step_capture, or nullptr when the stream
+    /// type does not support SSEP replay
+    virtual std::unique_ptr<step_recorder> create_step_recorder(const ExecutionConfig& /* config */) { return nullptr; }
+
 #ifdef ENABLE_ONEDNN_FOR_GPU
     virtual dnnl::stream& get_onednn_stream() = 0;
 #endif
@@ -90,6 +99,7 @@ public:
 protected:
     QueueTypes m_queue_type;
     SyncMethods m_sync_method;
+    dispatch_tap* m_tap = nullptr;
 };
 
 }  // namespace cldnn

@@ -304,6 +304,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/slice_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/slice_scatter_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/softmax_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/ssep_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/space_to_batch_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/space_to_depth_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/sparse_fill_empty_rows_gpu_test.cpp

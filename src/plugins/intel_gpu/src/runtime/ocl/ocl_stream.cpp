@@ -19,6 +19,7 @@
 #include "ocl_kernel.hpp"
 #include "ocl_memory.hpp"
 #include "ocl_user_event.hpp"
+#include "ocl_step_plan.hpp"
 
 // NOTE: Due to buggy scope transition of warnings we need to disable warning in place of use/instantation
 //       of some types (even though we already disabled them in scope of definition of these types).
@@ -227,6 +228,9 @@ ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config, 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 dnnl::stream& ocl_stream::get_onednn_stream() {
 #ifdef OV_GPU_VENDOR_INTEL
+    if (m_tap) {
+        m_tap->on_onednn_stream_request();
+    }
     OPENVINO_ASSERT(m_queue_type == QueueTypes::in_order, "[GPU] Can't create onednn stream handle as onednn doesn't support out-of-order queue");
     OPENVINO_ASSERT(_engine.get_device_info().vendor_id == INTEL_VENDOR_ID, "[GPU] Can't create onednn stream handle as for non-Intel devices");
     if (!_onednn_stream) {
@@ -269,6 +273,9 @@ void ocl_stream::set_arguments(kernel& kernel, const kernel_arguments_desc& args
     } catch (const cl::Error& err) {
         OPENVINO_THROW(OCL_ERR_MSG_FMT(err));
     }
+    if (m_tap) {
+        m_tap->on_set_args(kernel, args_desc, args);
+    }
 }
 
 event::ptr ocl_stream::enqueue_kernel(kernel& kernel,
@@ -294,6 +301,10 @@ event::ptr ocl_stream::enqueue_kernel(kernel& kernel,
 
     bool set_output_event = m_sync_method == SyncMethods::events || is_output;
 
+    if (m_tap) {
+        m_tap->on_kernel(kernel, args_desc);
+    }
+
     try {
         _command_queue.enqueueNDRangeKernel(kern, cl::NullRange, global, local, dep_events_ptr, set_output_event ? &ret_ev : nullptr);
     } catch (const cl::Error& err) {
@@ -317,6 +328,9 @@ event::ptr ocl_stream::enqueue_kernel(kernel& kernel,
 }
 
 void ocl_stream::enqueue_barrier(const std::vector<event::ptr>& deps) {
+    if (m_tap) {
+        m_tap->on_barrier();
+    }
     if (deps.empty()) {
         try {
             _command_queue.enqueueBarrierWithWaitList(nullptr, nullptr);
@@ -337,6 +351,9 @@ void ocl_stream::enqueue_barrier(const std::vector<event::ptr>& deps) {
 }
 
 event::ptr ocl_stream::enqueue_marker(const std::vector<event::ptr>& deps, bool is_output) {
+    if (m_tap) {
+        m_tap->on_marker();
+    }
     // Wait for all previously enqueued tasks if deps list is empty
     if (deps.empty()) {
         cl::Event ret_ev;
@@ -386,6 +403,10 @@ event::ptr ocl_stream::create_base_event() {
     return std::make_shared<ocl_event>(ret_ev, ++_queue_counter);
 }
 
+std::unique_ptr<step_recorder> ocl_stream::create_step_recorder(const ExecutionConfig& config) {
+    return std::make_unique<ocl_step_recorder>(*this, config);
+}
+
 std::unique_ptr<surfaces_lock> ocl_stream::create_surfaces_lock(const std::vector<memory::ptr>& mem) const {
     return std::unique_ptr<ocl::ocl_surfaces_lock>(new ocl::ocl_surfaces_lock(mem, *this));
 }
@@ -398,6 +419,9 @@ void ocl_stream::flush() const {
     }
 }
 void ocl_stream::finish() const {
+    if (m_tap) {
+        m_tap->on_host_sync("stream::finish");
+    }
     try {
         get_cl_queue().finish();
     } catch (const cl::Error& err) {
@@ -406,6 +430,9 @@ void ocl_stream::finish() const {
 }
 
 void ocl_stream::wait() {
+    if (m_tap) {
+        m_tap->on_host_sync("stream::wait");
+    }
     cl::Event ev;
 
     // Enqueue barrier with empty wait list to wait for all previously enqueued tasks
@@ -423,6 +450,7 @@ void ocl_stream::wait_for_events(const std::vector<event::ptr>& events) {
     }
 
     bool needs_barrier = false;
+    bool waits_for_device = false;
     std::vector<cl_event> clevents;
     for (const auto& ev : events) {
         if (!ev) {
@@ -432,10 +460,16 @@ void ocl_stream::wait_for_events(const std::vector<event::ptr>& events) {
         if (auto* ocl_base_ev = downcast<ocl_base_event>(ev.get())) {
             if (ocl_base_ev->get().get() != nullptr) {
                 clevents.push_back(ocl_base_ev->get().get());
+                // A user event is set by the host, so waiting for it does not wait for the device
+                waits_for_device |= dynamic_cast<ocl_user_event*>(ocl_base_ev) == nullptr;
             } else {
                 needs_barrier = true;
             }
         }
+    }
+
+    if (m_tap && (needs_barrier || waits_for_device)) {
+        m_tap->on_host_sync("stream::wait_for_events");
     }
 
     cl::Event barrier_ev;

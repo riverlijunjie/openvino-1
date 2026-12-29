@@ -92,6 +92,11 @@ OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_ternocl_int2, true, "Ena
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_rms_rope_fusion, true, "Enable/Disable the pass which folds per-head Q/K RMSNorm into RoPE")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, ternocl_int2_int8_prefill, false, "TernOCL ternary FullyConnected: run M > 8 on the int2 x int8 DPAS GEMM, quantizing activations to int8 per 128-group")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, record_replay, false, "Enable level-zero command list through record and replay for static models")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, ssep, 0, "Steady-State Execution Plan: 0 - off, 1 - capture steady steps and replay them (OpenCL), 2 - as 1 with a periodic shadow check against a normal step")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, ssep_verbose, 0, "SSEP logging: 0 - none, 1 - state changes and summary, 2 - every step")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, ssep_flush_interval, 16, "SSEP replay flushes the queue after this many commands (0 - only at the end of the step)")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, ssep_replay_pace_ns, 5000, "Minimum interval in ns between two kernel enqueues of an SSEP replay (0 - no pacing). Kernels enqueued back to back faster than the GPU drains them can slow the GPU down (measured on B70 with a 776-kernel decode step).")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, ssep_shadow_period, 16, "With SSEP=2, one of this many steps runs normally and its capture is compared with the replayed plan")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_mlir, false, "Enable/Disable MLIR/Graph-Compiler execution for supported subgraphs. Requires ENABLE_MLIR_FOR_GPU=ON at build time [EXPERIMENTAL, NOT PRODUCTION-READY]")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, mlir_patterns, "", "Overrides the subgraph patterns compiled through MLIR/Graph-Compiler: \"name1=Type1,Type2;name2=Type3\", where each entry is a chain of consecutive op types, e.g. \"sdpa=ScaledDotProductAttention;mm_bias=MatMul,Add\" (SDPA and MatMul with bias post-op). Empty keeps the built-in default set, \"*\" matches every supported operation [EXPERIMENTAL, MAY CHANGE OR BE REMOVED]")
 
